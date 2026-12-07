@@ -222,7 +222,7 @@ protected:
                                               {CacheGroupType::FULL, CacheGroupType::SWA},
                                               {"full", "state"},
                                               {f, s});
-            const int pool_blocks = std::max(minimum_pool_blocks, (count + 1) * shards + 8);
+            const int pool_blocks = std::max(minimum_pool_blocks, 4 * (count + 1) * shards);
             env.cache_config.finalizeBlockNums(pool_blocks, RuntimeConfig{});
             initializeEnvironmentPools(env, "eos_native_gpu", pool_blocks);
             full  = *env.pools_by_tag.at("full")->malloc((count + 1) * shards);

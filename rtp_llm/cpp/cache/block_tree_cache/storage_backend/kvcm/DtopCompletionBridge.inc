@@ -245,12 +245,17 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
                                    std::shared_ptr<StorageCompletionAdmission> admission = {}) {
     StorageRequest request;
     if (!decode_publication_enabled_ || !is_decode_role_ || parallelism_config_.tp_rank != 0
-        || completion_stopped_.load() || resource.decodeCompletionSubmitted())
+        || completion_stopped_.load() || decodePublicationCircuitBroken() || resource.decodeCompletionSubmitted())
         return request;
     if (Clock::now() >= deadline) return request;
     if (resource.batchSize() != 1 || computed_end == 0)
         return request;
-    const size_t base           = cache_config_.seq_size_per_block;
+    const size_t base = cache_config_.seq_size_per_block;
+    if (base == 0 || target_physical_shards_ == 0
+        || base > std::numeric_limits<size_t>::max() / target_physical_shards_) {
+        RTP_LLM_LOG_WARNING("DTOP_GPU invalid layout base=%zu shards=%d", base, target_physical_shards_);
+        return request;
+    }
     const size_t canonical_unit = base * target_physical_shards_;
     const size_t actual_computed_end = computed_end;
     const auto endpoint = resource.decode_endpoint;
@@ -261,8 +266,13 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     }
     std::unordered_map<std::string, BlockIndicesType> full_blocks;
     if (endpoint) {
-        for (const auto& [tag, latest] : endpoint->full_prefixes)
+        for (const auto& [tag, latest] : endpoint->full_prefixes) {
+            if (!latest) {
+                RTP_LLM_LOG_WARNING("DTOP_GPU null retained FULL prefix tag=%s", tag.c_str());
+                return request;
+            }
             full_blocks.emplace(tag, latest->blockIds());
+        }
     }
     const auto& source_blocks = [&](const std::string& tag) -> const BlockIndicesType& {
         const auto full = full_blocks.find(tag);
@@ -285,9 +295,18 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
             RTP_LLM_LOG_WARNING("DTOP_GPU missing retained group H=%zu tag=%s", endpoint->end, group.tag.c_str());
             return request;
         }
-        if (!entry.second.is_full)
-            unit = std::lcm(unit, group.seqSizePerBlock());
-        else if (!endpoint) {
+        if (!entry.second.is_full) {
+            const size_t span = group.seqSizePerBlock();
+            if (span == 0) {
+                RTP_LLM_LOG_WARNING("DTOP_GPU invalid zero block span tag=%s", group.tag.c_str());
+                return request;
+            }
+            const size_t factor = span / std::gcd(unit, span);
+            if (unit > computed_end / factor) {
+                return request;
+            }
+            unit *= factor;
+        } else if (!endpoint) {
             // Every lower ordinary candidate uses a subset of this FULL
             // prefix. Check it once, not again after each STATE/SWA backoff.
             const auto& blocks = source_blocks(entry.second.tag);
@@ -372,14 +391,17 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
         const auto& blocks = source_blocks(spec.tag);
         const auto& pool = pools_by_tag_.at(spec.tag);
         auto& charged = charged_blocks[pool.get()];
-        auto charge = [&](BlockIdxType block) {
+        auto charge = [&](BlockIdxType block) -> bool {
             if (charged.insert(block).second) {
                 const auto page_bytes = pool->blockSizeBytes();
-                RTP_LLM_CHECK_WITH_INFO(page_bytes <= std::numeric_limits<size_t>::max() - bytes,
-                                        "EOS source-page budget charge overflow");
+                if (page_bytes > std::numeric_limits<size_t>::max() - bytes) {
+                    RTP_LLM_LOG_WARNING("EOS source-page budget charge overflow");
+                    return false;
+                }
                 bytes += page_bytes;
                 ++unique_pages;
             }
+            return true;
         };
         auto* projected = spec.is_full ? &(*peer_blocks)[spec.tag] : nullptr;
         if (projected) projected->resize(request.keys->size());
@@ -397,10 +419,13 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
                 block = blocks.at(tokens / span - 1);
                 if (release_snapshot && isNullBlockIdx(block)) continue;
             }
-            if (spec.is_full && target_physical_shards_ > 1)
-                for (auto peer : projected->at(key)) charge(peer);
-            else
-                charge(block); // Replicated peers refer to this same physical page.
+            if (spec.is_full && target_physical_shards_ > 1) {
+                for (auto peer : projected->at(key)) {
+                    if (!charge(peer)) return {};
+                }
+            } else {
+                if (!charge(block)) return {}; // Replicated peers refer to this same physical page.
+            }
             // Same resolved-group append as P, without tree insertion or a
             // dense temporary GroupSetResource/tier-metadata matrix.
             BlockTreeStorer::appendDeviceGroup(request.handles[key], &spec.tag, &block, 1);
@@ -411,11 +436,16 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     // Release waits bookkeeping before freeing pages. Loads finish before Decode
     // is enqueued, and warmup returns before dispatch. Probe faults without
     // draining unrelated later GPU work; NotReady is not a quiescence proof.
-    setCudaDevice();
+    if (!trySetCudaDevice()) {
+        return {};
+    }
 #if USING_CUDA
     const auto writer_status = cudaStreamQuery(at::cuda::getCurrentCUDAStream().stream());
-    if (writer_status != cudaSuccess && writer_status != cudaErrorNotReady)
-        check_cuda_value(writer_status);
+    if (writer_status != cudaSuccess && writer_status != cudaErrorNotReady) {
+        RTP_LLM_LOG_WARNING("DTOP_GPU EOS CUDA stream query failed status=%d; skipping optional decode publication",
+                            static_cast<int>(writer_status));
+        return {};
+    }
 #endif
     if (Clock::now() >= deadline) return {};
     if (admission && (!endpoint || bytes > endpoint->retained_page_bytes)) {

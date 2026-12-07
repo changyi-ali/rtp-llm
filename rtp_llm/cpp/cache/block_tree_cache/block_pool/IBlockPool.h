@@ -68,6 +68,9 @@ public:
     void setCapacityChangeCallback(std::function<void()> callback);
 
     const std::string&  poolName() const;
+    double              configuredFrozenAbortLowerRatio() const noexcept {
+        return config_->frozen_block_abort_lower_ratio;
+    }
     virtual std::string debugString() const;
     virtual size_t      blockSizeBytes() const = 0;
 
@@ -99,6 +102,18 @@ public:
 
     // Number of distinct blocks carrying at least one tree reference of this type.
     size_t referencedBlocksNum(BlockTreeRefType ref_type) const;
+
+    struct FrozenHeadroomSnapshot {
+        size_t frozen_blocks{0};
+        size_t unfrozen_reserved{0};
+        size_t unfrozen_candidates{0};
+    };
+
+    // Atomically reads the physical FROZEN block count together with how many
+    // blocks in `reserved` and `new_candidates` are currently unfrozen.
+    // Caller provides deduplicated, mutually disjoint lists; invalid indices are skipped.
+    FrozenHeadroomSnapshot frozenHeadroomSnapshot(const BlockIdList& reserved,
+                                                  const BlockIdList& new_candidates) const;
 
     bool validBlock(BlockIdxType block) const;
     bool isAllocated(BlockIdxType block) const;

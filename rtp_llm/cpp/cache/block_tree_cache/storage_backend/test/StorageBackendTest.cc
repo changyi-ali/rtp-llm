@@ -2732,5 +2732,97 @@ TEST(StorageBackendTest, ResolvesGpuBufferAndGroupMetadataFromBoundResources) {
     backend.shutdown();
 }
 
+TEST(StorageBackendTest, DecodeCompletionPrepareRejectsMalformedOrUnallocatedWithoutAssertAbort) {
+    const bool previous_core_dump = StaticConfig::user_ft_core_dump_on_exception;
+    StaticConfig::user_ft_core_dump_on_exception = true;
+    block_tree_cache_detail::ScopeRollback restore_core_dump(
+        [previous_core_dump] { StaticConfig::user_ft_core_dump_on_exception = previous_core_dump; });
+
+    auto pool  = std::make_shared<TestBlockPool>();
+    auto block = pool->malloc().value();
+    pool->incRef(block);
+    TestBackend backend;
+    ASSERT_TRUE(initBackend(backend, pool));
+
+    auto unknown = makeRequest(block);
+    unknown.decode_completion = true;
+    unknown.handles.front().front().tag = "missing";
+    EXPECT_THROW(backend.prepareWrite(std::move(unknown)), StorageOperationBufferSafeFailure);
+
+    auto null_peer = makeRequest(block);
+    null_peer.decode_completion = true;
+    null_peer.decode_peer_blocks = std::make_shared<DecodePeerBlocks>(
+        DecodePeerBlocks{{null_peer.handles.front().front().tag, {{NULL_BLOCK_IDX}}}});
+    EXPECT_THROW(backend.prepareWrite(std::move(null_peer)), StorageOperationBufferSafeFailure);
+
+    struct TestAdmission final: StorageCompletionAdmission {};
+    auto freed = pool->malloc().value();
+    pool->incRef(freed);
+    pool->decRef(freed);
+    ASSERT_FALSE(pool->isAllocated(freed));
+    auto mixed = makeRequest(block);
+    mixed.decode_completion = true;
+    mixed.keys = std::make_shared<CacheKeysType>(CacheKeysType{1, 2});
+    mixed.handles.push_back({{"default", freed}});
+    auto admission = std::make_shared<TestAdmission>();
+    const std::weak_ptr<StorageCompletionAdmission> weak_admission = admission;
+    mixed.completion_admission = std::move(admission);
+    EXPECT_THROW(backend.prepareWrite(std::move(mixed)), StorageOperationBufferSafeFailure);
+
+    EXPECT_TRUE(weak_admission.expired());
+    EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+    EXPECT_EQ(pool->refCount(block), 1u);
+    pool->decRef(block);
+    backend.shutdown();
+}
+
+TEST(StorageBackendTest, CompletionSubmitThrowFallsBackWithOriginalWriteResult) {
+    struct CompletionThrowExecutor final: HoldingExecutor {
+        using HoldingExecutor::HoldingExecutor;
+        bool submitCompletion(Task) override {
+            throw std::bad_alloc();
+        }
+    };
+    struct AsyncCallbackBackend final: TestBackend {
+        using TestBackend::TestBackend;
+        WriteCompletion captured_done;
+        bool usesAsyncPayload(const StorageRequest&, bool is_write) const noexcept override {
+            return is_write;
+        }
+        bool startWriteImpl(const StorageRequest&, WriteCompletion done, WritePinFilter) override {
+            captured_done = std::move(done);
+            return true;
+        }
+    };
+
+    auto pool  = std::make_shared<TestBlockPool>();
+    auto block = pool->malloc().value();
+    pool->incRef(block);
+    auto executor = std::make_shared<CompletionThrowExecutor>();
+    AsyncCallbackBackend backend(/*init_result=*/true, executor);
+    ASSERT_TRUE(initBackend(backend, pool));
+
+    auto req = makeRequest(block);
+    req.decode_completion = true;
+    ASSERT_TRUE(backend.write(backend.prepareWrite(std::move(req))));
+    ASSERT_EQ(executor->runAll(), 1u);
+    ASSERT_TRUE(backend.captured_done);
+
+    std::atomic<int>  result_calls{0};
+    std::atomic<bool> result_on_worker{true};
+    backend.captured_done([&](bool on_worker) {
+        ++result_calls;
+        result_on_worker = on_worker;
+    });
+
+    EXPECT_EQ(result_calls.load(), 1);
+    EXPECT_FALSE(result_on_worker.load());
+    EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+    EXPECT_FALSE(pool->isFrozen(block));
+    EXPECT_EQ(pool->refCount(block), 1u);
+    pool->decRef(block);
+    backend.shutdown();
+}
+
 }  // namespace
 }  // namespace rtp_llm

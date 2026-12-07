@@ -192,6 +192,26 @@ bool IBlockPool::isFrozen(BlockIdxType block) const {
     return treeRefCountNoLock(block, BlockTreeRefType::FROZEN) != 0;
 }
 
+IBlockPool::FrozenHeadroomSnapshot IBlockPool::frozenHeadroomSnapshot(const BlockIdList& reserved,
+                                                                      const BlockIdList& new_candidates) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkInitializedNoLock();
+    FrozenHeadroomSnapshot snapshot;
+    const size_t           frozen_type = treeRefTypeIndex(BlockTreeRefType::FROZEN);
+    snapshot.frozen_blocks             = tree_referenced_block_counts_[frozen_type];
+    for (const auto block : reserved) {
+        if (validBlockNoLock(block) && tree_refcounts_by_type_[frozen_type][block] == 0) {
+            ++snapshot.unfrozen_reserved;
+        }
+    }
+    for (const auto block : new_candidates) {
+        if (validBlockNoLock(block) && tree_refcounts_by_type_[frozen_type][block] == 0) {
+            ++snapshot.unfrozen_candidates;
+        }
+    }
+    return snapshot;
+}
+
 std::function<void()> IBlockPool::prepareFrozenReferenceRelease(BlockIdList blocks) {
     std::lock_guard<std::mutex> lock(mutex_);
     checkInitializedNoLock();

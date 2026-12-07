@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <exception>
 #include <optional>
@@ -16,6 +17,31 @@
 namespace rtp_llm::storage_backend_detail {
 
 thread_local const StorageBackend* completing_backend = nullptr;
+struct StorageTaskState;
+thread_local StorageTaskState* active_write_state = nullptr;
+
+namespace {
+std::atomic<void (*)()> complete_timer_setup_hook{nullptr};
+}  // namespace
+
+void setCompleteTimerSetupHookForTest(void (*hook)()) noexcept {
+    complete_timer_setup_hook.store(hook, std::memory_order_release);
+}
+
+struct ActiveWriteSettlement {
+    std::shared_ptr<void> owner;
+    void (*release)(void*) noexcept = nullptr;
+
+    void reset() noexcept {
+        if (owner && release) {
+            release(owner.get());
+        }
+        release = nullptr;
+        owner.reset();
+    }
+};
+
+void attachActiveWriteSettlement(std::shared_ptr<void> owner, void (*release)(void*) noexcept) noexcept;
 
 uint64_t nextTraceId() {
     static std::atomic<uint64_t> next{1};
@@ -57,10 +83,14 @@ struct StorageTaskState {
     // transport owner alive until the token and protected tasks are discharged.
     std::shared_ptr<void> completion_resources;
     std::shared_ptr<StorageTaskState> quarantine_next;
+    ActiveWriteSettlement             settlement;
     bool completion_protected{false};
     bool quarantined{false};
     std::once_flag   finish_once;
     std::atomic<bool>                 completion_started{false};
+    void releaseSettlement() noexcept {
+        settlement.reset();
+    }
     void             finish() {
         std::call_once(finish_once, [this] {
             if (publication_pins) {
@@ -77,9 +107,17 @@ struct StorageTaskState {
     }
 
     ~StorageTaskState() {
+        releaseSettlement();
         finish();
     }
 };
+
+void attachActiveWriteSettlement(std::shared_ptr<void> owner, void (*release)(void*) noexcept) noexcept {
+    if (active_write_state) {
+        active_write_state->settlement.owner   = std::move(owner);
+        active_write_state->settlement.release = release;
+    }
+}
 
 // Keep one copy of the settlement state across the worker and RPC callback.
 template<typename Result, typename Settle>
@@ -92,12 +130,19 @@ auto makeIoCompletion(std::shared_ptr<StorageBackendExecutor> executor,
         if (state->completion_started.exchange(true))
             return;
         if (asynchronous) {
+            std::shared_ptr<Result> pending;
             try {
-                if (executor->submitCompletion([continuation, result, error]() mutable {
-                        (*continuation)(std::move(result), true, false, std::move(error));
-                    }))
+                pending  = std::make_shared<Result>();
+                *pending = std::move(result);
+                if (executor->submitCompletion([continuation, pending, error]() mutable {
+                        (*continuation)(std::move(*pending), true, false, std::move(error));
+                    })) {
                     return;
+                }
             } catch (...) {}
+            if (pending) {
+                result = std::move(*pending);
+            }
         }
         (*continuation)(std::move(result), !asynchronous, false, std::move(error));
     };
@@ -479,7 +524,16 @@ StorageBackend::prepare(StorageRequest request, bool for_write, uint64_t trace_i
         state->publication_pins->reserve(sources.size());
         state->pins.reserve(sources.size());
         for (auto& pin : sources) {
-            state->publication_pins->push_back(pin.pool->pinForRemotePublication(pin.block));
+            if (for_write && state->request.decode_completion) {
+                auto token = pin.pool->tryPinForRemotePublication(pin.block);
+                if (!token) {
+                    throw StorageOperationBufferSafeFailure(
+                        "Decode publication source block is no longer allocated");
+                }
+                state->publication_pins->push_back(std::move(token));
+            } else {
+                state->publication_pins->push_back(pin.pool->pinForRemotePublication(pin.block));
+            }
             state->pins.push_back(std::move(pin));
         }
         timer.finish(true);
@@ -502,41 +556,67 @@ StorageBackend::prepare(StorageRequest request, bool for_write, uint64_t trace_i
 }
 
 void StorageBackend::validateRequest(const StorageRequest& request, bool allow_null_blocks, bool for_write) const {
-    RTP_LLM_CHECK_WITH_INFO(request.keys != nullptr, "storage request requires cache keys");
-    RTP_LLM_CHECK_WITH_INFO(request.handles.size() == request.keys->size(),
-                            "storage request key/handle count mismatch: keys=%zu handles=%zu",
-                            request.keys->size(),
-                            request.handles.size());
+    const bool decode_fail_safe = for_write && request.decode_completion;
+    auto       fail_invalid     = [decode_fail_safe](const std::string& message) {
+        if (decode_fail_safe) {
+            throw StorageOperationBufferSafeFailure(message);
+        }
+        RTP_LLM_CHECK_WITH_INFO(false, "%s", message.c_str());
+    };
+    auto check_valid = [&](bool condition, auto&& make_message) {
+        if (condition) {
+            return;
+        }
+        fail_invalid(make_message());
+    };
     RTP_LLM_CHECK_WITH_INFO(!request.decode_completion || for_write, "Decode publication is write-only");
+    if (request.keys == nullptr) {
+        fail_invalid("storage request requires cache keys");
+    }
+    check_valid(request.handles.size() == request.keys->size(), [&] {
+        return "storage request key/handle count mismatch: keys=" + std::to_string(request.keys->size())
+               + " handles=" + std::to_string(request.handles.size());
+    });
     if (request.decode_peer_blocks) {
         RTP_LLM_CHECK_WITH_INFO(for_write && request.decode_completion,
                                 "peer source blocks require a completed Decode write");
         for (const auto& [tag, rows] : *request.decode_peer_blocks) {
-            RTP_LLM_CHECK_WITH_INFO(rows.size() == request.handles.size(), "Decode peer key count mismatch");
+            if (rows.size() != request.handles.size()) {
+                fail_invalid("Decode peer key count mismatch");
+            }
             for (size_t key = 0; key < rows.size(); ++key) {
                 if (rows[key].empty()) continue;
                 const auto& handles = request.handles[key];
                 const auto found = std::find_if(handles.begin(), handles.end(),
                                                 [&](const auto& handle) { return handle.tag == tag; });
-                RTP_LLM_CHECK_WITH_INFO(found != handles.end(), "Decode peers have no source handle");
-                for (const auto peer : rows[key])
-                    RTP_LLM_CHECK_WITH_INFO(!isNullBlockIdx(peer), "null Decode peer source block");
+                if (found == handles.end()) {
+                    fail_invalid("Decode peers have no source handle");
+                }
+                for (const auto peer : rows[key]) {
+                    if (isNullBlockIdx(peer)) {
+                        fail_invalid("null Decode peer source block");
+                    }
+                }
             }
         }
     }
     for (size_t key_index = 0; key_index < request.handles.size(); ++key_index) {
         std::unordered_set<std::string> seen_tags;
         for (const auto& handle : request.handles[key_index]) {
-            RTP_LLM_CHECK_WITH_INFO(!handle.tag.empty(), "storage handle has empty tag at key=%zu", key_index);
+            check_valid(!handle.tag.empty(),
+                        [&] { return "storage handle has empty tag at key=" + std::to_string(key_index); });
+            if (decode_fail_safe) {
+                check_valid(pools_by_tag_.find(handle.tag) != pools_by_tag_.end(),
+                            [&] { return "storage request has unknown tag=" + handle.tag; });
+            }
             (void)topology().group(handle.tag);
-            RTP_LLM_CHECK_WITH_INFO(seen_tags.emplace(handle.tag).second,
-                                    "storage request has duplicate tag=%s at key=%zu",
-                                    handle.tag.c_str(),
-                                    key_index);
-            RTP_LLM_CHECK_WITH_INFO(allow_null_blocks || !isNullBlockIdx(handle.block),
-                                    "storage request has null block for tag=%s at key=%zu",
-                                    handle.tag.c_str(),
-                                    key_index);
+            check_valid(seen_tags.emplace(handle.tag).second, [&] {
+                return "storage request has duplicate tag=" + handle.tag + " at key=" + std::to_string(key_index);
+            });
+            check_valid(allow_null_blocks || !isNullBlockIdx(handle.block), [&] {
+                return "storage request has null block for tag=" + handle.tag
+                       + " at key=" + std::to_string(key_index);
+            });
         }
     }
 }
@@ -650,12 +730,21 @@ void StorageBackend::read(StorageRequest request, std::shared_ptr<StorageBackend
                     std::optional<StorageQuarantineReason> quarantine_reason;
                     auto local_target_protection = StorageLocalTargetProtection::LEGACY;
                     if (error.ok()) {
-                        try {
-                            std::optional<TransferStageTimer> complete;
-                            if (io_kind == AsyncProfileKind::Lifecycle)
+                        std::optional<TransferStageTimer> complete;
+                        if (io_kind == AsyncProfileKind::Lifecycle) {
+                            try {
+                                if (const auto hook = storage_backend_detail::complete_timer_setup_hook.load(
+                                        std::memory_order_acquire)) {
+                                    hook();
+                                }
                                 complete.emplace(nullptr, "read_complete", state->request.request_id.value_or(-1), 0,
                                                  state->request.handles.size(), world_rank_, "storage_backend",
                                                  state->trace_id, CacheStageContext::storage("read"));
+                            } catch (...) {
+                                // Best-effort completion profiling must never mask or misclassify settlement.
+                            }
+                        }
+                        try {
                             if (failure) std::rethrow_exception(failure);
                             result();
                             if (state->request.transfer_task->expired()) {
@@ -692,6 +781,7 @@ void StorageBackend::read(StorageRequest request, std::shared_ptr<StorageBackend
                             }
                             error = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "unknown storage read failure");
                         }
+                        if (complete) complete->finish(error.ok());
                         io.finish(error.ok());
                     }
                     auto settle = stageValue("read_settle", state->request, "read", state->trace_id);
@@ -821,17 +911,27 @@ bool StorageBackend::dispatchWrite(StorageWriteTask task,
                                 WriteResult result, bool on_worker, bool before_io = false,
                                 std::exception_ptr failure = {}) mutable {
             block_tree_cache_detail::ScopeRollback retire(std::move(finished));
+            block_tree_cache_detail::ScopeRollback release_settlement([&] { state->releaseSettlement(); });
             storage_backend_detail::invokeCallback(this, [&] {
                 bool success = false;
                 std::optional<StorageQuarantineReason> quarantine_reason;
                 auto local_target_protection = StorageLocalTargetProtection::LEGACY;
                 if (run) {
-                    try {
-                        std::optional<TransferStageTimer> complete;
-                        if (io_kind == AsyncProfileKind::Lifecycle)
+                    std::optional<TransferStageTimer> complete;
+                    if (io_kind == AsyncProfileKind::Lifecycle) {
+                        try {
+                            if (const auto hook = storage_backend_detail::complete_timer_setup_hook.load(
+                                    std::memory_order_acquire)) {
+                                hook();
+                            }
                             complete.emplace(nullptr, "write_complete", state->request.request_id.value_or(-1), 0,
                                              state->request.handles.size(), world_rank_, "storage_backend",
                                              state->trace_id, CacheStageContext::storage("write"));
+                        } catch (...) {
+                            // Best-effort completion profiling must never mask or misclassify settlement.
+                        }
+                    }
+                    try {
                         if (failure) std::rethrow_exception(failure);
                         if (result)
                             result(on_worker);
@@ -865,8 +965,13 @@ bool StorageBackend::dispatchWrite(StorageWriteTask task,
                         }
                         RTP_LLM_LOG_ERROR("StorageBackend write failed with an unknown exception");
                     }
+                    if (complete) complete->finish(success);
                     io.finish(success);
                 }
+                // Release result captures and task settlement leases (including KVCM quarantine headroom
+                // leases) after any freezeBlock in quarantineTask and before retire() wakes shutdown/waiters.
+                result = {};
+                state->releaseSettlement();
                 auto settle = stageValue("write_settle", state->request, "write", state->trace_id);
                 // A recorded reason was already quarantined before fallible reporting.
                 if (!quarantine_reason) state->finish();
@@ -879,22 +984,14 @@ bool StorageBackend::dispatchWrite(StorageWriteTask task,
             return;
         }
         std::function<void(WriteResult, bool, std::exception_ptr)> complete;
+        WriteCompletion                   on_write_complete;
+        WritePinFilter                    retain_pins;
+        std::optional<TransferStageTimer> submit;
         try {
             complete = storage_backend_detail::makeIoCompletion<WriteResult>(
                 executor_, state, settle_write);
-        } catch (...) {
-            // No startWriteImpl/writeImpl call has occurred. Preserve the
-            // original error without manufacturing an UNKNOWN buffer owner.
-            settle_write({}, false, true, std::current_exception());
-            return;
-        }
-        try {
-            std::optional<TransferStageTimer> submit;
-            if (io_kind == AsyncProfileKind::Lifecycle)
-                submit.emplace(nullptr, "write_submit", state->request.request_id.value_or(-1), 0,
-                               state->request.handles.size(), world_rank_, "storage_backend",
-                               state->trace_id, CacheStageContext::storage("write"));
-            auto retain_pins = [this, state](const std::vector<size_t>& key_indices) {
+            on_write_complete = [complete](WriteResult result) { complete(std::move(result), true, {}); };
+            retain_pins = [this, state](const std::vector<size_t>& key_indices) {
                 if (key_indices.size() == state->request.handles.size())
                     return;
                 // Decode peers are a request sidecar; keep every retained key's peer pages too.
@@ -935,9 +1032,23 @@ bool StorageBackend::dispatchWrite(StorageWriteTask task,
                 if (publication)
                     publication->erase(publication->begin() + kept, publication->end());
             };
-            if (startWriteImpl(state->request,
-                               [complete](WriteResult result) { complete(std::move(result), true, {}); },
-                               std::move(retain_pins)))
+            if (io_kind == AsyncProfileKind::Lifecycle)
+                submit.emplace(nullptr, "write_submit", state->request.request_id.value_or(-1), 0,
+                               state->request.handles.size(), world_rank_, "storage_backend",
+                               state->trace_id, CacheStageContext::storage("write"));
+        } catch (...) {
+            // No startWriteImpl/writeImpl call has occurred. Preserve the
+            // original error without manufacturing an UNKNOWN buffer owner.
+            settle_write({}, false, true, std::current_exception());
+            return;
+        }
+        try {
+            auto* const previous_write_state = storage_backend_detail::active_write_state;
+            storage_backend_detail::active_write_state = state.get();
+            block_tree_cache_detail::ScopeRollback restore_write_state([previous_write_state] {
+                storage_backend_detail::active_write_state = previous_write_state;
+            });
+            if (startWriteImpl(state->request, std::move(on_write_complete), std::move(retain_pins)))
                 return;
         } catch (...) {
             complete({}, false, std::current_exception());
