@@ -1306,6 +1306,10 @@ bool KVCacheManager::captureCompletedDecode(const BatchKVCacheResource& resource
     return coordinator_manager_ && coordinator_manager_->captureCompletedDecode(resource, computed_end, finished);
 }
 
+void KVCacheManager::completePrefill(const BatchKVCacheResource& resource, int64_t end, int64_t request_id) const {
+    if (coordinator_manager_) coordinator_manager_->completePrefill(resource, end, request_id);
+}
+
 void KVCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {
     RTP_LLM_PROFILE_FUNCTION();
     const int64_t begin_time_us = metrics_reporter_ == nullptr ? 0 : currentTimeUs();

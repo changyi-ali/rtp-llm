@@ -12,7 +12,8 @@ namespace rtp_llm {
 
 enum class CacheBlockOrigin : uint8_t { Unknown = 0, Prefill = 1, Decode = 2 };
 
-// The final producer of a complete canonical block owns its attribution.
+// Phase state: successful Prefill consumes every complete prefix block. A tail
+// completed later by Decode remains Decode until a future Prefill consumes it.
 inline CacheBlockOrigin blockComputeOrigin(size_t block_index, size_t block_tokens, int64_t prefill_end) {
     if (prefill_end < 0 || block_tokens == 0) {
         return CacheBlockOrigin::Unknown;
@@ -72,14 +73,9 @@ struct CacheHandoffOrigins {
     CacheBlockOrigin origin(size_t index, size_t stride) const {
         if (!stride || index >= std::numeric_limits<size_t>::max() / stride || prefill_end < 0)
             return CacheBlockOrigin::Unknown;
-        const uint64_t begin = index * stride, end = begin + stride;
-        const uint64_t local = std::max<int64_t>(0, decode.reused_tokens);
-        if (end <= local) return decode.project(begin, end);
-        if (end > static_cast<uint64_t>(prefill_end)) return CacheBlockOrigin::Decode;
-        if (!prefill) return CacheBlockOrigin::Unknown;
-        if (end > static_cast<uint64_t>(prefill->reused_tokens)) return CacheBlockOrigin::Prefill;
-        const auto source = prefill->project(std::max(local, begin), end);
-        return begin < local && decode.project(begin, local) != source ? CacheBlockOrigin::Unknown : source;
+        // The completed P boundary overrides both read snapshots, including a
+        // D prefix loaded before the P handoff arrived.
+        return blockComputeOrigin(index, stride, prefill_end);
     }
 };
 }  // namespace rtp_llm

@@ -804,10 +804,10 @@ TEST_F(PrefillCompletionRpcTest, PublicationBoundaryComesFromSuccessfulLocalLoad
             EXPECT_FALSE(boundary);
         }
         if (mode == "valid" || mode == "disabled") {
-            EXPECT_EQ(CacheBlockOrigin::Decode, service.stream->kvCache().handoffBlockOrigin(0, 1));
+            EXPECT_EQ(CacheBlockOrigin::Prefill, service.stream->kvCache().handoffBlockOrigin(0, 1));
             EXPECT_EQ(CacheBlockOrigin::Prefill, service.stream->kvCache().handoffBlockOrigin(1, 1));
         } else if (mode == "legacy" || mode == "malformed_origins") {
-            EXPECT_EQ(CacheBlockOrigin::Unknown, service.stream->kvCache().handoffBlockOrigin(1, 1));
+            EXPECT_EQ(CacheBlockOrigin::Prefill, service.stream->kvCache().handoffBlockOrigin(1, 1));
             EXPECT_EQ(CacheBlockOrigin::Decode, service.stream->kvCache().handoffBlockOrigin(3, 1));
         }
         if (!accepted) {

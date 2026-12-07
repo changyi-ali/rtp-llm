@@ -949,6 +949,17 @@ bool CoordinatorCacheManager::canStartDecodePublication(const BatchKVCacheResour
     return backend && backend->canStartDecodePublication(resource);
 }
 
+void CoordinatorCacheManager::completePrefill(const BatchKVCacheResource& resource, int64_t end, int64_t request_id) {
+    if (!block_tree_cache_ || end <= 0 || resource.batchSize() == 0) return;
+    const auto& mapper = cp_slot_mapper_;
+    const size_t stride = mapper ? mapper->reuseBlockTokens(config_) : seqSizePerBlock();
+    if (!stride) return;
+    const auto& full_keys = resource.cacheKeys(0);
+    auto keys = mapper && mapper->isSharded() ? cpCanonicalCacheKeys(mapper, full_keys) : full_keys;
+    keys.resize(std::min(keys.size(), static_cast<size_t>(end) / stride));
+    block_tree_cache_->markPrefillComplete(keys, request_id);
+}
+
 void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {
     resident_prefix_length  = 0;
     auto& kv_cache_resource = insert_info.batch_kv_cache_resource;
@@ -1057,10 +1068,12 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
         for (size_t i = 0; i < reused && i < cached.reused_block_origins.size(); ++i) {
             origins[i] = cached.reused_block_origins[i];
         }
-        for (size_t i = reused; i < publish_prefix; ++i) {
-            origins[i] = insert_info.from_decode_handoff ?
-                             kv_cache_resource->handoffBlockOrigin(i, stride) :
-                             blockComputeOrigin(i, stride, insert_info.prefill_computed_end);
+        for (size_t i = 0; i < publish_prefix; ++i) {
+            const auto phase = insert_info.from_decode_handoff ? kv_cache_resource->handoffBlockOrigin(i, stride) :
+                blockComputeOrigin(i, stride, insert_info.prefill_computed_end);
+            // Successful Prefill consumes reused D/unknown too; a D handoff's
+            // complete P prefix overrides D's earlier local load snapshot.
+            if (phase == CacheBlockOrigin::Prefill || i >= reused) origins[i] = phase;
         }
         size_t remote_reuse_begin = 0;
         size_t remote_reuse_end   = 0;

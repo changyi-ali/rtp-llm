@@ -506,7 +506,9 @@ message MultimodalCacheSpanPB {
 message CacheReuseOriginPrefixPB {
     int64 reused_tokens = 1;
     int32 block_tokens = 2;
-    // One byte per complete adopted block: 0 unknown, 1 prefill, 2 decode.
+    // One byte per complete block: 0 unknown, 1 prefill, 2 decode.
+    // New senders export the consumed P state after successful Prefill; the
+    // receiver's confirmed load boundary remains authoritative.
     bytes origins = 3;
 }
 
@@ -525,7 +527,7 @@ message GenerateRequestPB {
     repeated MultimodalCacheSpanPB multimodal_cache_spans = 12;
     reserved 13;
     reserved "prefill_kv_handoff";
-    // Advisory history for GENERATE. The receiver establishes the load boundary locally.
+    // Advisory completed phase for GENERATE. The receiver establishes the load boundary locally.
     CacheReuseOriginPrefixPB prefill_reuse_origins = 14;
 }
 

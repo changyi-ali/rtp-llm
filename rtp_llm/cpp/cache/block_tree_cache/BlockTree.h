@@ -61,6 +61,8 @@ public:
     ~BlockTree();
 
     std::vector<TreeNode*> findNode(const CacheKeysType& cache_keys) const;
+    // Caller holds the tree lock. Missing keys are not retained or created.
+    void markPrefillComplete(const CacheKeysType& cache_keys);
 
     bool isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const;
 

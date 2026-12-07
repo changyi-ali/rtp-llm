@@ -15,18 +15,18 @@ TEST(CacheKeyMetaTest, ReturnsOnlyTheAdoptedSuffixAndPreservesUnknown) {
               (std::vector<O>{O::Unknown, O::Unknown, O::Prefill}));
 }
 
-TEST(CacheKeyMetaTest, DecodeRepublishKeepsPriorOriginsAndOwnsTheBlockItCompletes) {
+TEST(CacheKeyMetaTest, DecodeRepublishKeepsConsumedPrefillPrefixAndOwnsTheTailItCompletes) {
     using O = CacheBlockOrigin;
-    // The first four tokens came from an earlier Decode. Prefill computed
-    // through token count ten. Decode finished the third four-token block.
+    // Prefill consumes the earlier Decode prefix through token count ten.
+    // Decode finishes only the third four-token block.
     CacheHandoffOrigins handoff{10, CacheReuseOriginPrefix{4, 4, std::string(1, char(O::Decode))}, {}};
     std::vector<O> origins;
     for (size_t i = 0; i < 3; ++i) origins.push_back(handoff.origin(i, 4));
     const auto wire = encodeCacheKeyMetas(origins, 3);
-    EXPECT_EQ(wire, (std::vector<std::string>{"D", "P", "D"}));
+    EXPECT_EQ(wire, (std::vector<std::string>{"P", "P", "D"}));
     const auto counts = countBlockOrigins(decodeCacheKeyMetas(wire, 0, 3), 4, 12);
-    EXPECT_EQ(counts.prefill, 4);
-    EXPECT_EQ(counts.decode, 8);
+    EXPECT_EQ(counts.prefill, 8);
+    EXPECT_EQ(counts.decode, 4);
     EXPECT_EQ(counts.unknown, 0);
 }
 

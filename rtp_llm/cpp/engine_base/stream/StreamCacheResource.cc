@@ -126,6 +126,31 @@ void StreamCacheResource::publishCompletedDecode(size_t computed_end) {
     }
 }
 
+void StreamCacheResource::completePrefill() {
+    if (prefill_completed_ || fake_inited_ || stream_->isFakeStream() || stream_->hasErrorWithoutLock() || !pdLoadReady()
+        || (resource_context_.role_type != RoleType::PREFILL && resource_context_.role_type != RoleType::PDFUSION)
+        || !resource_context_.cache_manager || batch_kv_cache_resource_->batchSize() == 0) return;
+    const int64_t end = stream_->inputLength();
+    if (!batch_kv_cache_resource_->recordPrefillComputedEnd(end)) return;
+    prefill_completed_ = true;
+    const auto stride = reuseBlockTokens();
+    if (stride > 0) {
+        // Keep adopted origins and reuse metrics as the read-time snapshot.
+        // The wire represents the state after this successful Prefill instead.
+        const auto complete = end / stride;
+        prefill_handoff_origins_ = CacheReuseOriginPrefix{
+            complete * stride, stride, std::string(complete, static_cast<char>(CacheBlockOrigin::Prefill))};
+    }
+    if (reuseCache()) {
+        try {
+            resource_context_.cache_manager->completePrefill(*batch_kv_cache_resource_, end, stream_->streamId());
+        } catch (const std::exception& error) {
+            RTP_LLM_LOG_WARNING("Prefill cache phase notification failed request=%ld: %s",
+                                stream_->streamId(), error.what());
+        }
+    }
+}
+
 int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_DEBUG("stream [%s] try release [%lu] blocks", stream_->streamLogTag().c_str(), nums);
@@ -291,6 +316,7 @@ absl::Status StreamCacheResource::initKVBlock() {
 void StreamCacheResource::clearCacheReuseState() {
     cache_reuse_metrics_.stream_cache_prefill_origin_reuse_length = 0;
     cache_reuse_metrics_.stream_cache_decode_origin_reuse_length = 0;
+    cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length = 0;
     stream_->setReuseLength(0);
     stream_->setMtpTokenIndex(0);
     stream_->setInitialReuseLength(0);
@@ -352,6 +378,11 @@ void StreamCacheResource::publishAllocatorReuse(const LoadAsyncContext& context,
                             total,
                             tokens);
     const size_t backend = total - local;
+    // Metadata is aligned to the actually adopted remote suffix. Failed loads
+    // and local-only fallback contribute zero, regardless of match results.
+    cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length =
+        resource_context_.role_type == RoleType::DECODE ? 0 :
+        countBlockOrigins(context.remoteBlockOrigins(), tokens, backend * tokens).decode;
     auto& adopted = batch_kv_cache_resource_->cacheResource(0).reused_block_origins;
     adopted.resize(local, CacheBlockOrigin::Unknown);
     if (backend > 0) {
@@ -483,6 +514,8 @@ void StreamCacheResource::reportCacheReuseMetrics() {
     cache_reuse_metrics_.stream_cache_disk_reuse_length   = stream_->diskReuseLength();
     cache_reuse_metrics_.stream_cache_remote_reuse_length = stream_->remoteReuseLength();
     cache_reuse_metrics_.report_reuse_metrics             = true;
+    cache_reuse_metrics_.report_prefill_reuse_benefit =
+        resource_context_.role_type == RoleType::PREFILL || resource_context_.role_type == RoleType::PDFUSION;
     kmonitor::MetricsTags tags;
     stream_->metrics_reporter_->report<RtpLLMCacheReuseMetrics, RtpLLMCacheReuseMetricsCollector>(
         &tags, &cache_reuse_metrics_);
@@ -721,7 +754,8 @@ CacheReuseOriginPrefix StreamCacheResource::adoptedOriginPrefix() const {
 }
 
 void StreamCacheResource::holdKVCacheForPDSep() {
-    prefill_handoff_origins_ = adoptedOriginPrefix();
+    // Successful completion produced the outbound state. Do not resurrect the
+    // earlier read-time D snapshot when taking the connector reference.
     auto&       resource   = batch_kv_cache_resource_->cacheResource(0);
     const auto& cache_keys = resource.cacheKeys();
     auto        ref = resource_context_.cache_manager->incrKVCacheRef(resource, cache_keys, /*is_connector=*/true);

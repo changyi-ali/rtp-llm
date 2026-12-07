@@ -154,6 +154,8 @@ public:
                  const std::vector<std::string>&),
                 (override));
     MOCK_METHOD(void, shutdown, (), (noexcept, override));
+    MOCK_METHOD(bool, updateCacheKeyMeta,
+                (const std::string&, const std::string&, const std::vector<int64_t>&, const std::string&), (override));
     MOCK_METHOD((std::pair<bool, kv_cache_manager::Locations>),
                 match,
                 (const std::string&,

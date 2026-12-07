@@ -544,19 +544,19 @@ TEST(BatchKVCacheResourcePublicationTest, ResourceOwnsFixedDeadlineOnceAndFallba
     EXPECT_FALSE(resource.beginDecodePublication()); // UNKNOWN cannot reopen an admitted request.
 }
 
-TEST(CacheHandoffOriginTest, PreservesHistoricalDecodeAcrossRepublishAndDifferentBlockSizes) {
+TEST(CacheHandoffOriginTest, ConsumesHistoricalDecodeAcrossRepublishAndDifferentBlockSizes) {
     BatchKVCacheResource resource;
     const CacheReuseOriginPrefix prefill{4, 2, std::string("\x02\x01", 2)};
     const CacheReuseOriginPrefix decode{2, 1, std::string("\x02\x02", 2)};
     resource.recordHandoffOrigins(7, prefill, decode);
-    EXPECT_EQ(CacheBlockOrigin::Decode, resource.handoffBlockOrigin(0, 2));
+    EXPECT_EQ(CacheBlockOrigin::Prefill, resource.handoffBlockOrigin(0, 2));
     EXPECT_EQ(CacheBlockOrigin::Prefill, resource.handoffBlockOrigin(1, 2));
     EXPECT_EQ(CacheBlockOrigin::Prefill, resource.handoffBlockOrigin(2, 2));
     EXPECT_EQ(CacheBlockOrigin::Decode, resource.handoffBlockOrigin(3, 2)); // crosses the handoff
-    EXPECT_EQ(CacheBlockOrigin::Unknown, resource.handoffBlockOrigin(0, 4)); // mixed historical producers
+    EXPECT_EQ(CacheBlockOrigin::Prefill, resource.handoffBlockOrigin(0, 4));
     BatchKVCacheResource legacy;
     ASSERT_TRUE(legacy.recordPrefillComputedEnd(7));
-    EXPECT_EQ(CacheBlockOrigin::Unknown, legacy.handoffBlockOrigin(1, 2));
+    EXPECT_EQ(CacheBlockOrigin::Prefill, legacy.handoffBlockOrigin(1, 2));
     EXPECT_EQ(CacheBlockOrigin::Decode, legacy.handoffBlockOrigin(3, 2));
 }
 

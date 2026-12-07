@@ -233,6 +233,59 @@ TEST_F(GenerateStreamTest, testConstruct) {
     auto stream2 = builder.createDecoderStream({1, 2, 3, 4, 5}, {1, 2, 3});
 }
 
+TEST_F(GenerateStreamTest, ValidatedFirstOutputConsumesPrefillInNormalSpeculativeAndPrefillOnlyPaths) {
+    for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        for (const std::string mode : {"normal", "speculative", "prefill_only"}) {
+            SCOPED_TRACE(mode);
+            GenerateStreamBuilder builder;
+            ResourceContext context;
+            context.role_type = role;
+            context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
+            ASSERT_TRUE(context.cache_manager->init());
+            auto config = std::make_shared<GenerateConfig>();
+            config->max_new_tokens = mode == "prefill_only" ? 0 : 8;
+            auto stream = builder.createContextStream({1, 2, 3, 4, 5}, config, context);
+            stream->generate_status_->status.store(StreamState::RUNNING);
+            EXPECT_FALSE(stream->streamCacheResource().prefillHandoffOrigins());
+            if (mode == "speculative") {
+                auto buffer = std::make_shared<SpeculativeExecutorStreamOutput>();
+                buffer->tokens = torch::zeros({1, 1}, torch::kInt32);
+                stream->setSPOutputBuffer(buffer);
+                stream->specUpdate({torch::tensor({{17}}, torch::kInt32), 1, -1, {}, {}});
+            } else if (mode == "prefill_only") {
+                stream->update({torch::empty({1, 0}, torch::kInt32), 0});
+            } else {
+                updateOneToken(stream, 17);
+            }
+            ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+            EXPECT_EQ(stream->kvCache().prefillComputedEnd(), 5);
+            const auto& handoff = stream->streamCacheResource().prefillHandoffOrigins();
+            ASSERT_TRUE(handoff);
+            EXPECT_EQ(handoff->reused_tokens, 4);
+            EXPECT_EQ(handoff->origins, std::string(2, static_cast<char>(CacheBlockOrigin::Prefill)));
+            EXPECT_EQ(stream->kvCache().handoffBlockOrigin(2, 2), CacheBlockOrigin::Decode);
+        }
+    }
+}
+
+TEST_F(GenerateStreamTest, FailedFirstOutputAndCancelledPrefillDoNotConsume) {
+    for (const bool cancelled : {false, true}) {
+        GenerateStreamBuilder builder;
+        ResourceContext context;
+        context.role_type = RoleType::PREFILL;
+        context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
+        ASSERT_TRUE(context.cache_manager->init());
+        auto stream = builder.createContextStream({1, 2, 3, 4, 5}, nullptr, context);
+        stream->generate_status_->status.store(StreamState::RUNNING);
+        if (cancelled) stream->reportError(ErrorCode::CANCELLED, "before Prefill completes");
+        // Invalid sampler output is rejected by CompleteTokenIds before the hook.
+        updateOneToken(stream, cancelled ? 17 : 2000);
+        EXPECT_TRUE(stream->hasError());
+        EXPECT_FALSE(stream->kvCache().prefillComputedEnd());
+        EXPECT_FALSE(stream->streamCacheResource().prefillHandoffOrigins());
+    }
+}
+
 TEST_F(GenerateStreamTest, CacheExposedWaitIncludesRetriedLoadWindow) {
     GenerateStreamBuilder builder;
     auto                  stream = builder.createContextStream({1, 2, 3});

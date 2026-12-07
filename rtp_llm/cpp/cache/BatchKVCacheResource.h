@@ -372,8 +372,7 @@ public:
     }
     CacheBlockOrigin handoffBlockOrigin(size_t index, size_t stride) const {
         if (handoff_origins_) return handoff_origins_->origin(index, stride);
-        return blockComputeOrigin(index, stride, prefill_computed_end_.value_or(-1)) == CacheBlockOrigin::Decode
-                   ? CacheBlockOrigin::Decode : CacheBlockOrigin::Unknown;
+        return blockComputeOrigin(index, stride, prefill_computed_end_.value_or(-1));
     }
     void copyHandoffOriginsFrom(const BatchKVCacheResource& source) { handoff_origins_ = source.handoff_origins_; }
 

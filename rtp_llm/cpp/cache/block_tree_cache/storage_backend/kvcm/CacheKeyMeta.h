@@ -6,7 +6,7 @@
 
 namespace rtp_llm::kvcm {
 
-// Single-byte producer tags. Older or unrecognized payloads have unknown origin.
+// Single-byte phase tags. Older or unrecognized payloads have unknown state.
 inline constexpr char kPrefillMeta[] = "P";
 inline constexpr char kDecodeMeta[] = "D";
 

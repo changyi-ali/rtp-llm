@@ -53,6 +53,14 @@ BlockTreeNodeRangeResult BlockTree::visitNodeRangeLocked(size_t                 
     return result;
 }
 
+void BlockTree::markPrefillComplete(const CacheKeysType& cache_keys) {
+    for (auto* node : findNode(cache_keys)) {
+        for (auto& resource : node->group_set_resources) {
+            if (resource.getTopTier() != Tier::NONE) resource.origin = CacheBlockOrigin::Prefill;
+        }
+    }
+}
+
 BlockTree::~BlockTree() {
     releaseNode(root_.get());
     for (const std::unique_ptr<TreeNode>& node : node_pool_) {
@@ -248,6 +256,10 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
                     continue;
                 }
                 const Tier previous_tier = existing.getTopTier();
+                // Phase metadata belongs to the logical key, even when the
+                // existing allocation wins and no payload is replaced.
+                if (origin == CacheBlockOrigin::Prefill && previous_tier != Tier::NONE)
+                    existing.origin = CacheBlockOrigin::Prefill;
                 const bool full_device =
                     incoming_tier == Tier::DEVICE && group_sets_[group_set_id]->groupType() == CacheGroupType::FULL;
                 if (!full_device
@@ -293,7 +305,10 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
                 // Incoming DEVICE data is already computed; replace ownership without a transfer.
                 publishTier(current, group_set_id, incoming, incoming_tier);
                 existing.setBlocks(incoming_tier, incoming.getBlocks(incoming_tier));
-                existing.origin = origin;
+                // Consumed state lasts for this live key. A late producer's
+                // stale D snapshot must not undo it during tier replacement.
+                if (previous_tier == Tier::NONE || existing.origin != CacheBlockOrigin::Prefill)
+                    existing.origin = origin;
                 if (old_blocks != nullptr) {
                     old_blocks->push_back(previous_block);
                     existing.evictFromTier(previous_tier);

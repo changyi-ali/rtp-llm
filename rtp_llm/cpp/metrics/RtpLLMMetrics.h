@@ -1303,6 +1303,8 @@ public:
     int64_t stream_cache_prefill_origin_reuse_length = 0;
     int64_t stream_cache_decode_origin_reuse_length = 0;
     int64_t stream_cache_unknown_origin_reuse_length = 0;
+    int64_t stream_cache_remote_decode_origin_reuse_length = 0;
+    bool report_prefill_reuse_benefit = false;
 
     std::optional<double> reuse_block_first_hit_idletime_ms;
     double                reuse_block_hit_idletime_ms = 0;
@@ -1521,6 +1523,8 @@ public:
     kmonitor::MutableMetric* stream_cache_prefill_origin_reuse_length_metric  = nullptr;
     kmonitor::MutableMetric* stream_cache_decode_origin_reuse_length_metric  = nullptr;
     kmonitor::MutableMetric* stream_cache_unknown_origin_reuse_length_metric  = nullptr;
+    kmonitor::MutableMetric* stream_cache_remote_decode_origin_reuse_length_metric = nullptr;
+    kmonitor::MutableMetric* stream_cache_decode_to_prefill_reuse_length_metric = nullptr;
     kmonitor::MutableMetric* reuse_block_first_hit_idletime_ms_metric = nullptr;
     kmonitor::MutableMetric* reuse_block_hit_idletime_ms_metric       = nullptr;
     kmonitor::MutableMetric* match_cost_time_us_metric                = nullptr;

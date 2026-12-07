@@ -32,20 +32,59 @@ pipeline.stop()
 
 ## Reuse length by block origin
 
-RTP attributes each complete logical block to the stage that finished computing it.
-For example, with 16 tokens per block and a Prefill handoff at token count 20,
-the first block is Prefill and a second block completed by Decode is Decode.
-Copying or writing back a block preserves its known origin.
+The tags describe cache **phase state**, shared across sessions in the same cache
+instance. `D` means a complete block produced by Decode that has not yet been
+consumed by a successful Prefill. After successful Prefill, all its complete
+prefix blocks become `P`, including reused `D` and unknown blocks. With 16 tokens
+per block and Prefill ending at token count 20, the first block becomes `P`;
+the partial second block becomes `D` if Decode completes it. Decode inherits the
+consumed `P` prefix even if it preloaded an older `D` copy before the handoff.
+Failure or cancellation before Prefill computation and token/processor validation
+complete does not consume blocks. A later output delivery or Decode failure does
+not roll back an already completed Prefill.
+Local live entries keep `P` when a late stale `D` copy is published; evicted keys
+leave no tombstones.
 
 The metrics `rtp_llm_stream_cache_prefill_origin_reuse_length`,
 `rtp_llm_stream_cache_decode_origin_reuse_length`, and
 `rtp_llm_stream_cache_unknown_origin_reuse_length` count tokens in the prefix
-actually reused by a request. Their sum gives its total reuse length. Historical
-entries, unsupported metadata, and ambiguous sources contribute to unknown.
+actually reused by a request, using a snapshot taken when the load is adopted,
+before Prefill consumes the blocks. Their sum gives its total reuse length.
+These existing metrics cover local and remote reuse. Historical entries,
+unsupported metadata, and ambiguous sources contribute to unknown.
+
+Use `rtp_llm_stream_cache_decode_to_prefill_reuse_length` for the total
+instance-wide D-to-P benefit across local and remote tiers. It reports the
+snapshot's D-token count only for Prefill and PD fusion; Decode emits no sample.
+The older `...decode_origin_reuse_length` remains unchanged and also includes
+Decode-side reuse, so aggregating it across all roles would mix D-to-D reuse
+into the D-to-P benefit.
+
+`rtp_llm_stream_cache_remote_decode_origin_reuse_length` isolates the D-to-P reuse
+benefit: tokens in `D` blocks actually adopted from the remote suffix on Prefill
+or PD fusion. A failed remote load, local-only fallback, or no remote reuse
+contributes zero. Decode does not emit this metric. It measures reuse across
+the entire shared instance, with no same-session restriction.
 
 Remote attribution requires a KVCM server that stores `cache_key_metas` and an
 RTP build linked against its matching client RPM (`KVCM_HAS_CACHE_KEY_META`).
 RTP writes the one-byte tags `P` and `D` alongside the existing cache keys.
+Consuming existing remote entries additionally requires the SDK feature
+`KVCM_HAS_CACHE_KEY_META_UPDATE` and `MetaClient::UpdateCacheKeyMeta` support on
+the server. All complete canonical prefix keys are sent, even when
+`skip_remote_reused_write` suppresses their payload write. The notification
+updates live replicas in the registered instance; missing keys are no-ops.
+
+Metadata updates run in the existing bounded backend queue, outside the forward
+loop and tree lock. They start at most two attempts before the task deadline;
+each RPC uses the configured SDK channel timeout. They are drained during
+shutdown. Queue rejection, expiry, unsupported SDKs and RPC
+failure leave remote metadata unchanged and are logged; KVCM reports
+`rtp_llm_remote_cache_outcome_qps{stage="prefill_complete",outcome=...}` with
+`updated`, `failed`, `rejected`, `expired`, or `disabled`. Admission alone is
+not a remote success. Concurrent reads may still observe `D` before the queued
+update commits. Keys that disappear entirely and are recreated after that
+update require a later Prefill notification; no global history is retained.
 
 ## Cache Tiers (L1 / L2 / L3)
 

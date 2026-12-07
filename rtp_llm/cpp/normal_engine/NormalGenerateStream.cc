@@ -334,6 +334,17 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
                       isStreaming(),
                       update_info.update_remote_generate);
 
+    // A final Prefill produces the first output (or the explicit prefill-only
+    // empty output). Intermediate context work has no such output. This runs
+    // under GenerateStream's mutex after forward and token/processor validation,
+    // before P-D handoff or output preparation/publication, in normal/MTP paths.
+    // Later output delivery or Decode failures do not undo completed Prefill.
+    if (update_info.output_start_pos == inputLength()
+        && (update_info.num_new_tokens > 0 || generateConfig()->isPrefillOnly())
+        && !hasErrorWithoutLock()) {
+        streamCacheResource().completePrefill();
+    }
+
     if (queryPdSep() && update_info.update_remote_generate) {
         // Hold KV cache even when the stream already finished in prefill
         // (e.g. stop words hit): the decode role still issues RemoteLoad for
