@@ -9,7 +9,38 @@
 
 namespace kv_cache_manager {
 
-class MockMetaClient: public MetaClient {
+// New SDKs add a storage replica requirement to StartWrite. Keep existing
+// six-argument expectations usable with both SDK signatures.
+template<typename Derived, typename Signature>
+class MetaClientStartWriteBase: public MetaClient {};
+
+template<typename Derived, typename ReplicaRequirement>
+class MetaClientStartWriteBase<
+    Derived,
+    std::pair<ClientErrorCode, WriteLocation> (MetaClient::*)(const std::string&,
+                                                             const std::vector<int64_t>&,
+                                                             const std::vector<int64_t>&,
+                                                             const std::vector<std::string>&,
+                                                             int64_t,
+                                                             int32_t,
+                                                             ReplicaRequirement)>: public MetaClient {
+public:
+    std::pair<ClientErrorCode, WriteLocation> StartWrite(const std::string& trace_id,
+                                                        const std::vector<int64_t>& keys,
+                                                        const std::vector<int64_t>& tokens,
+                                                        const std::vector<std::string>& spec_groups,
+                                                        int64_t timeout,
+                                                        int32_t min_replica_count,
+                                                        ReplicaRequirement requirement) override {
+        // These tests exercise the legacy request path, which has no constraint.
+        // Fail explicitly if a future caller starts using a nonempty requirement.
+        EXPECT_FALSE(requirement.has_value());
+        return static_cast<Derived*>(this)->StartWrite(
+            trace_id, keys, tokens, spec_groups, timeout, min_replica_count);
+    }
+};
+
+class MockMetaClient: public MetaClientStartWriteBase<MockMetaClient, decltype(&MetaClient::StartWrite)> {
 public:
     MOCK_METHOD((std::pair<ClientErrorCode, Locations>),
                 MatchLocation,
@@ -29,7 +60,7 @@ public:
                  const std::vector<std::string>&,
                  int64_t,
                  int32_t),
-                (override));
+                ());
     MOCK_METHOD(ClientErrorCode,
                 FinishWrite,
                 (const std::string&, const std::string&, const BlockMask&, const Locations&),
