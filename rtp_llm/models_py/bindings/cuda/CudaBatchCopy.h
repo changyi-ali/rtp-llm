@@ -7,8 +7,7 @@
 
 namespace rtp_llm {
 
-// The CUDA batch APIs share per-device submission serialization; the lock
-// covers submission only. Each caller owns its stream and completion fence.
+// Serialize 1D batch submissions per device. Callers wait for completion outside the lock.
 inline std::mutex& cudaBatchSubmitMutex(int device_index) {
     static std::mutex registry_mutex;
     static std::unordered_map<int, std::unique_ptr<std::mutex>> mutexes;
