@@ -419,6 +419,52 @@ TEST_F(PrefillRpcServerTest, AllocateNegotiatesPrefillCompletionPerAttempt) {
     }
 }
 
+TEST_F(PrefillRpcServerTest, vitQueueFullCancelsDecodeWaitingForKvAndPreservesError) {
+    class WaitingDecode final: public RpcService::Service {
+    public:
+        grpc::Status RemoteGenerate(grpc::ServerContext*                                            ctx,
+                                    grpc::ServerReaderWriter<GenerateOutputsPB, GenerateRequestPB>* rpc) override {
+            GenerateRequestPB load;
+            if (!rpc->Read(&load) || !rpc->Write(GenerateOutputsPB{})) {
+                return grpc::Status(grpc::StatusCode::INTERNAL, "missing load request");
+            }
+            // Like a KV load, this wait is independent of the client's write side.
+            while (!ctx->IsCancelled()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return grpc::Status::OK;
+        }
+    } decode;
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&decode);
+    auto server = builder.BuildAndStart();
+    ASSERT_TRUE(server);
+
+    GenerateInputPB request;
+    auto            context = makeContext(&request);
+    context->stub           = RpcService::NewStub(server->InProcessChannel(grpc::ChannelArguments{}));
+    context->client_context = std::make_shared<grpc::ClientContext>();
+    context->client_context->set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    context->client_stream = context->stub->RemoteGenerate(context->client_context.get());
+    ASSERT_TRUE(context->client_stream->Write(GenerateRequestPB{}));
+    GenerateOutputsPB ack;
+    ASSERT_TRUE(context->client_stream->Read(&ack));
+
+    TestPrefillRpcServer prefill;
+    context->stream_ = makeWaitingStream();
+    context->stream_->reportError(ErrorCode::CONCURRENCY_LIMIT_ERROR, "ViT queue is full");
+    prefill.pollLocalOutput(*context);
+    context->stream_.reset();
+
+    EXPECT_EQ(context->closeGrpcStream().error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_EQ(context->error_status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    ErrorDetailsPB details;
+    ASSERT_TRUE(details.ParseFromString(context->error_status.error_details()));
+    EXPECT_EQ(details.error_code(), static_cast<int64_t>(ErrorCode::CONCURRENCY_LIMIT_ERROR));
+    EXPECT_NE(details.error_message().find("ViT queue is full"), std::string::npos);
+    context->markRpcHandlingCompleted();
+}
+
 TEST_F(PrefillRpcServerTest, waitStreamBeforeRunUsesEachServerTimeout) {
     TestPrefillRpcServer first_server;
     first_server.setPrefillMaxWaitTimeoutForTest(1);
