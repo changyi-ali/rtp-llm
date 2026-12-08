@@ -236,7 +236,7 @@ private:
     std::unique_ptr<EvictionTaskRunner> task_runner_;
     int                                 host_timeout_ms_{0};
     int                                 disk_timeout_ms_{0};
-    size_t                              max_descriptors_per_batch_{32};
+    size_t                              max_descriptors_per_batch_;
     size_t                              disk_cache_evict_max_pending_bytes_;
     size_t                              next_disk_evict_group_{0};
     std::vector<DropEvictionMetricRecord>* active_drop_metrics_{nullptr};
