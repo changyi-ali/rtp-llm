@@ -1742,6 +1742,10 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
         // for spec-decode linear attention, we need to adjust cache blocks
         if (accept_token_num > 1 && stream_cache_resource_) {
             int seq_size_per_block = seqSizePerBlock();
+            if (!kvCache().dspark_release_computed_end
+                && (seq_size_per_block <= 0 || (seq_size_per_block > 1 && accept_token_num > seq_size_per_block))) {
+                kvCacheMutable().dspark_release_linear_state_invalid = true;
+            }
 
             // 1. swap cache blocks of accept tokens to corresponding blocks
             auto [cached_src_block_idx, cached_des_block_idx] =
@@ -1838,7 +1842,6 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
             // clipped end for release without scanning pages or enqueuing I/O.
             if (finished && hasEventWithoutLock(StreamEvents::GenerateDone) && !hasErrorWithoutLock()) {
                 resource.dspark_release_computed_end = final_computed;
-                resource.dspark_release_stop_clipped = nxt_cached_len > 0 && final_computed < static_cast<size_t>(nxt_cached_len);
             }
             return;
         }

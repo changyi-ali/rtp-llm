@@ -245,7 +245,7 @@ public:
         dspark_state_backfills.swap(other.dspark_state_backfills);
         dspark_release_admission.swap(other.dspark_release_admission);
         std::swap(dspark_release_provenance_lost, other.dspark_release_provenance_lost);
-        std::swap(dspark_release_stop_clipped, other.dspark_release_stop_clipped);
+        std::swap(dspark_release_linear_state_invalid, other.dspark_release_linear_state_invalid);
         std::swap(decode_completion_submitted_, other.decode_completion_submitted_);
         std::swap(decode_preparing_, other.decode_preparing_);
         std::swap(decode_attempts_, other.decode_attempts_);
@@ -331,7 +331,9 @@ public:
     std::unordered_map<std::string, std::unordered_map<size_t, size_t>> dspark_state_backfills;
     std::shared_ptr<StorageCompletionAdmission> dspark_release_admission;
     bool dspark_release_provenance_lost = false;
-    bool dspark_release_stop_clipped = false;
+    // Sticky guard: true if a speculative swap before final release exceeded seq_size_per_block
+    // tokens in one step (seq_size_per_block == 1 is an identity layout and is exempt).
+    bool dspark_release_linear_state_invalid = false;
 
     // Scheduler-owned idempotency only. Payloads stay in their native GPU pools;
     // StorageBackend owns the retained references after EOS admission.
@@ -380,7 +382,7 @@ private:
         dspark_state_backfills.clear();
         dspark_release_admission.reset();
         dspark_release_provenance_lost = false;
-        dspark_release_stop_clipped = false;
+        dspark_release_linear_state_invalid = false;
         decode_completion_submitted_ = decode_preparing_ = false;
         decode_attempts_ = 0;
         decode_eos_at_.reset(); decode_deadline_.reset(); prefill_computed_end_.reset();

@@ -367,24 +367,47 @@ TEST_F(KVCacheManagerTest, DsparkReleaseSelectsCompleteTerminalStateIndependentl
     missing_swa_omits_state.reset();
     EXPECT_EQ(f.refs(), baseline);
 
-    // Physical-block ring reuse: latest slot owning the reused physical ID passes,
-    // while a slot overwritten by a later tail slot (>= end/span) is rejected.
-    resource.mutableBlockIds(0, "swa").setAt(0, f.block("swa", 2));
+    // Any duplicate non-zero physical block ID in an SWA row is an invariant
+    // violation (earlier slot, later tail slot, or non-target slots) and rejects
+    // terminal state publication while keeping the FULL prefix.
     resource.mutableBlockIds(0, "swa").setAt(2, f.block("swa", 2));
-    auto ring_latest_ok = f.manager->retainReleasedDSparkPages(resource);
-    ASSERT_TRUE(ring_latest_ok);
-    EXPECT_EQ(ring_latest_ok->blocks.at("swa"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, f.block("swa", 2)}));
-    ring_latest_ok.reset();
+    resource.mutableBlockIds(0, "swa").setAt(0, f.block("swa", 2));
+    auto duplicate_earlier_omits_state = f.manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(duplicate_earlier_omits_state);
+    EXPECT_EQ(duplicate_earlier_omits_state->end, 12u);
+    EXPECT_EQ(duplicate_earlier_omits_state->blocks.at("state"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    EXPECT_EQ(duplicate_earlier_omits_state->blocks.at("swa"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    duplicate_earlier_omits_state.reset();
+    EXPECT_EQ(f.refs(), baseline);
 
+    resource.mutableBlockIds(0, "swa").setAt(0, f.block("swa", 0));
     resource.mutableBlockIds(0, "swa").setAt(3, f.block("swa", 2));
     auto tail_overwrote = f.manager->retainReleasedDSparkPages(resource);
     ASSERT_TRUE(tail_overwrote);
+    EXPECT_EQ(tail_overwrote->end, 12u);
+    EXPECT_EQ(tail_overwrote->blocks.at("state"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
     EXPECT_EQ(tail_overwrote->blocks.at("swa"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
     tail_overwrote.reset();
     EXPECT_EQ(f.refs(), baseline);
 
-    resource.mutableBlockIds(0, "swa").setAt(0, f.block("swa", 0));
     resource.mutableBlockIds(0, "swa").setAt(3, f.block("swa", 3));
+    resource.mutableBlockIds(0, "swa").setAt(1, f.block("swa", 0));
+    auto duplicate_non_target_omits_state = f.manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(duplicate_non_target_omits_state);
+    EXPECT_EQ(duplicate_non_target_omits_state->end, 12u);
+    EXPECT_EQ(duplicate_non_target_omits_state->blocks.at("state"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    EXPECT_EQ(duplicate_non_target_omits_state->blocks.at("swa"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    duplicate_non_target_omits_state.reset();
+    EXPECT_EQ(f.refs(), baseline);
+
+    resource.mutableBlockIds(0, "swa").setAt(1, f.block("swa", 1));
+    auto restored = f.manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->blocks.at("state"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, f.block("state", 2)}));
+    EXPECT_EQ(restored->blocks.at("swa"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, f.block("swa", 2)}));
+    restored.reset();
+    EXPECT_EQ(f.refs(), baseline);
+
     std::shared_ptr<StorageCompletionAdmission> admission;
     EXPECT_FALSE(f.manager->retainReleasedDSparkPages(resource, &admission));
     EXPECT_FALSE(admission);
@@ -456,13 +479,13 @@ TEST_F(KVCacheManagerTest, ReleaseSupportsPostSwapLinearPublicationAndGuardsBoun
     EXPECT_EQ(terminal->blocks.at("linear"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, linear_blocks[2]}));
     terminal.reset();
 
-    // Stop-word clipping inside a speculative packet omits post-swap LINEAR state.
-    resource.dspark_release_stop_clipped = true;
-    auto clipped = manager->retainReleasedDSparkPages(resource);
-    ASSERT_TRUE(clipped);
-    EXPECT_EQ(clipped->blocks.at("linear"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
-    clipped.reset();
-    resource.dspark_release_stop_clipped = false;
+    // Multi-block speculative swap overflow (accept_token_num > seq_size_per_block) omits LINEAR state.
+    resource.dspark_release_linear_state_invalid = true;
+    auto invalid_linear = manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(invalid_linear);
+    EXPECT_EQ(invalid_linear->blocks.at("linear"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    invalid_linear.reset();
+    resource.dspark_release_linear_state_invalid = false;
 
     // Decode starting mid-sequence must prove Prefill handoff covered dspark_decode_start.
     resource.dspark_decode_start = 4;
@@ -476,6 +499,14 @@ TEST_F(KVCacheManagerTest, ReleaseSupportsPostSwapLinearPublicationAndGuardsBoun
     ASSERT_TRUE(valid_handoff);
     EXPECT_EQ(valid_handoff->blocks.at("linear"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, linear_blocks[2]}));
     valid_handoff.reset();
+
+    // Duplicate non-zero physical block ID in LINEAR row rejects terminal state publication.
+    resource.mutableBlockIds(0, "linear").setAt(0, linear_blocks[2]);
+    auto duplicate_linear = manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(duplicate_linear);
+    EXPECT_EQ(duplicate_linear->blocks.at("linear"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    duplicate_linear.reset();
+    resource.mutableBlockIds(0, "linear").setAt(0, linear_blocks[0]);
 
     // Backfilled LINEAR hole cannot publish terminal state.
     resource.dspark_state_backfills["linear"][2] = 12;
