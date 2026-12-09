@@ -618,7 +618,8 @@ public:
 
     spec::SpeculativeSamplerOutput forward(const std::list<GenerateStreamPtr>& streams,
                                            SamplerOutput&                      draft_sampler_output,
-                                           SamplerOutput&                      target_sampler_output) override {
+                                           SamplerOutput&                      target_sampler_output,
+                                           bool /*block_verification*/) override {
         ++forward_count_;
         return output_holder.get();
     }

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <numeric>
+#include <type_traits>
 #include <cuda/std/limits>
 #include <cub/block/block_adjacent_difference.cuh>
 #include <cub/block/block_reduce.cuh>
@@ -48,6 +49,7 @@ struct SamplingTempStorage {
         typename BlockScan<T, BLOCK_THREADS, SCAN_ALGORITHM>::TempStorage     scan;
         typename BlockReduce<T, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage reduce;
         typename BlockReduce<Pair<T>, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage reduce_pair;
+        typename BlockReduce<int, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage     reduce_index;
         typename BlockAdjacentDifference<bool, BLOCK_THREADS>::TempStorage          adj_diff;
     } block_prim;
     struct {
@@ -275,7 +277,8 @@ template<uint32_t             BLOCK_THREADS,
          uint32_t             VEC_SIZE,
          bool                 DETERMINISTIC,
          typename DType,
-         typename IdType>
+         typename IdType,
+         bool BLOCK_VERIFICATION>
 __global__ void rejection_sampling_kernel(DType*         draft_probs,
                                           IdType*        draft_token_ids,
                                           DType*         uniform_samples,
@@ -297,8 +300,11 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
                                           const DType*   accept_target_probs,
                                           const DType*   accept_draft_probs,
                                           int32_t*       output_verified_draft_lengths) {
-    const uint32_t bx = blockIdx.x, tx = threadIdx.x;
-    const uint32_t row_idx = bx;
+    static_assert(!BLOCK_VERIFICATION || std::is_same_v<IdType, int32_t>,
+                  "Block verification stores FP32 prefix weights in signed int32 token slots");
+    constexpr float kLogZero = -cuda::std::numeric_limits<float>::infinity();
+    const uint32_t  bx = blockIdx.x, tx = threadIdx.x;
+    const uint32_t  row_idx = bx;
 
     extern __shared__ __align__(alignof(SamplingTempStorage<DType, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
         uint8_t       smem_sampling[];
@@ -318,46 +324,62 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
     __shared__ int  s_pos;
     __shared__ bool s_skip_residual_sampling;
 
+    const bool    use_block  = BLOCK_VERIFICATION && do_sample[row_idx];
+    const int64_t draft_row  = int64_t(row_idx) * num_speculative_tokens;
+    const int64_t target_row = int64_t(row_idx) * (num_speculative_tokens + 1);
+    IdType*       row_output = output_token_ids + target_row;
+
     if (tx == 0) {
         if (output_verified_draft_lengths) {
             output_verified_draft_lengths[row_idx] = valid_length;
         }
-        bool direct_target_fallback = false;
-        int  pos                    = valid_length;
+        bool  direct_target_fallback = false;
+        int   pos                    = valid_length;
+        float log_h                  = 0.0f;
         for (int i = 0; i < valid_length; ++i) {
-            IdType draft_id  = draft_token_ids[row_idx * num_speculative_tokens + i];
-            IdType target_id = target_token_ids[(row_idx * (num_speculative_tokens + 1) + i) * target_token_stride
-                                                + target_token_stride - 1];
+            IdType draft_id  = draft_token_ids[draft_row + i];
+            IdType target_id = target_token_ids[(target_row + i) * target_token_stride + target_token_stride - 1];
 
             // A point-mass target row is the one-hot at its greedy target
-            // token, so q(draft_id) is exactly 1.0f when the draft proposed
+            // token, so target_prob is exactly 1.0f when the draft proposed
             // that token and 0.0f otherwise — bit-identical to reading the
             // materialized one-hot matrix, which the greedy sampler skipped.
-            float q = target_candidate_ids ?
-                          accept_target_probs[row_idx * num_speculative_tokens + i] :
-                      target_probs_point_mass ?
-                          (draft_id == target_id ? 1.0f : 0.0f) :
-                          target_probs[(row_idx * (num_speculative_tokens + 1) + i) * target_vocab_size + draft_id];
-            float p = target_candidate_ids ?
-                          accept_draft_probs[row_idx * num_speculative_tokens + i] :
-                      draft_probs_point_mass ?
-                          1.0f :
-                          draft_probs[(row_idx * num_speculative_tokens + i) * target_vocab_size + draft_id];
-            DType u = uniform_samples[row_idx * (num_speculative_tokens + 1) + i];
+            float target_prob = target_candidate_ids    ? accept_target_probs[draft_row + i] :
+                      target_probs_point_mass ? (draft_id == target_id ? 1.0f : 0.0f) :
+                                                target_probs[(target_row + i) * target_vocab_size + draft_id];
+            float draft_prob = target_candidate_ids   ? accept_draft_probs[draft_row + i] :
+                      draft_probs_point_mass ? 1.0f :
+                                               draft_probs[(draft_row + i) * target_vocab_size + draft_id];
+            if (use_block) {
+                // Algorithm 2 of Sun et al. (arXiv:2403.10444). Keep log h_i in
+                // the unused output slot until the backward pass chooses a prefix.
+                // This covers arbitrary draft lengths without allocating scratch.
+                row_output[i] = __float_as_int(log_h);
+                if (log_h == kLogZero || !(target_prob > 0.0f && draft_prob >= 0.0f)) {
+                    log_h = kLogZero;
+                } else if (draft_prob == 0.0f) {
+                    // A positive target mass with zero draft mass saturates the ratio.
+                    log_h = 0.0f;
+                } else {
+                    log_h = fminf(0.0f, log_h + (logf(target_prob) - logf(draft_prob)));
+                }
+                continue;
+            }
+            DType u = uniform_samples[target_row + i];
 
             bool same_token = target_id == draft_id;
-            bool accept     = (do_sample[row_idx] && u * p < q) || (!do_sample[row_idx] && same_token);
+            bool accept     = (do_sample[row_idx] && u * draft_prob < target_prob) || (!do_sample[row_idx] && same_token);
             if (accept) {
-                output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = draft_id;
+                row_output[i] = draft_id;
             } else {
                 pos = i;
                 // Greedy verification already has the exact target token.
                 // Rejection-residual sampling is only valid for stochastic
                 // speculative decoding.
                 if (!do_sample[row_idx]) {
-                    output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = target_id;
+                    row_output[i] = target_id;
                     for (int p = i + 1; p < num_speculative_tokens + 1; ++p) {
-                        output_token_ids[row_idx * (num_speculative_tokens + 1) + p] = -1;
+                        row_output[p] = -1;
                     }
                     direct_target_fallback = true;
                 }
@@ -365,15 +387,23 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
             }
         }
 
+        if (use_block && valid_length > 0 && log_h < 0.0f
+            && logf(uniform_samples[target_row + valid_length - 1]) >= log_h) {
+            pos = valid_length - 1;
+        }
         output_accepted_token_num[row_idx] = pos + 1;
 
         if (pos == valid_length) {
+            if (use_block) {
+                for (int i = 0; i < pos; ++i) {
+                    row_output[i] = draft_token_ids[draft_row + i];
+                }
+            }
             IdType bonus_token_id =
-                target_token_ids[(row_idx * (num_speculative_tokens + 1) + pos) * target_token_stride
-                                 + target_token_stride - 1];
-            output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = bonus_token_id;
+                target_token_ids[(target_row + pos) * target_token_stride + target_token_stride - 1];
+            row_output[pos] = bonus_token_id;
             for (int p = pos + 1; p < num_speculative_tokens + 1; ++p) {
-                output_token_ids[row_idx * (num_speculative_tokens + 1) + p] = -1;
+                row_output[p] = -1;
             }
         }
 
@@ -400,94 +430,89 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
     }
     int pos = s_pos;
 
-    // Residual target token at the rejected position: the greedy verify row's
-    // chosen token (last column of target_token_ids). A point-mass target
-    // distribution is the one-hot here, so the residual relu(q - p) is
-    // synthesized from this id instead of loading target_probs.
-    const IdType residual_target_id =
-        target_probs_point_mass ? target_token_ids[(row_idx * (num_speculative_tokens + 1) + pos) * target_token_stride
-                                                   + target_token_stride - 1] :
-                                  IdType(0);
-
-    // sample from relu(target_probs - draft_probs)
-    DType                              sum_relu_q_minus_p(0);
-    flashinfer::vec_t<DType, VEC_SIZE> q_vec, p_vec;
-    DType                              relu_q_minus_p[VEC_SIZE];
-    for (uint32_t i = 0; i < flashinfer::ceil_div(target_vocab_size, BLOCK_THREADS * VEC_SIZE); ++i) {
-        q_vec.fill(DType(0));
-        p_vec.fill(DType(0));
-        if ((i * BLOCK_THREADS + tx) * VEC_SIZE < target_vocab_size) {
+    // The compact layout already aligns draft weights to target candidate IDs.
+    // In both layouts a correction has weights [scale * target - draft]_+.
+    auto load_residual = [&](int step, uint32_t first, float scale) {
+        flashinfer::vec_t<DType, VEC_SIZE> target, draft;
+        target.fill(DType(0));
+        if (first < target_vocab_size) {
             if (target_probs_point_mass) {
-                synthesizePointMassProbVec<VEC_SIZE>(q_vec, residual_target_id, (i * BLOCK_THREADS + tx) * VEC_SIZE);
+                const IdType id = target_token_ids[(target_row + step + 1) * target_token_stride - 1];
+                synthesizePointMassProbVec<VEC_SIZE>(target, id, first);
             } else {
-                q_vec.load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * target_vocab_size
-                           + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+                target.load(target_probs + (target_row + step) * target_vocab_size + first);
             }
-            if (pos != num_speculative_tokens) {
-                // there is no draft_probs for the bonus token
-                if (draft_probs_point_mass) {
-                    synthesizePointMassProbVec<VEC_SIZE>(p_vec,
-                                                         draft_token_ids[row_idx * num_speculative_tokens + pos],
-                                                         (i * BLOCK_THREADS + tx) * VEC_SIZE);
-                } else {
-                    p_vec.load(draft_probs + (row_idx * num_speculative_tokens + pos) * target_vocab_size
-                               + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-                }
+            if (draft_probs_point_mass) {
+                synthesizePointMassProbVec<VEC_SIZE>(draft, draft_token_ids[draft_row + step], first);
+            } else {
+                draft.load(draft_probs + (draft_row + step) * target_vocab_size + first);
             }
-        }
 #pragma unroll
-        for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-            relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], DType(0));
+            for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+                target[j] = max((BLOCK_VERIFICATION ? scale * target[j] : target[j]) - draft[j], DType(0));
+            }
         }
-        sum_relu_q_minus_p += BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
-                                  .template Sum<VEC_SIZE>(relu_q_minus_p);
+        return target;
+    };
+
+    DType          sum_relu_q_minus_p;
+    float          scale = 1.0f;
+    const uint32_t tiles = flashinfer::ceil_div(target_vocab_size, BLOCK_THREADS * VEC_SIZE);
+    while (true) {
+        const float log_scale = use_block ? __int_as_float(row_output[pos]) : 0.0f;
+        if (use_block) {
+            if (log_scale == kLogZero) {
+                // h_pos is zero, so every residual weight is zero. h_0 = 1.
+                --pos;
+                continue;
+            }
+            scale = expf(log_scale);
+        }
+        sum_relu_q_minus_p = 0;
+        for (uint32_t i = 0; i < tiles; ++i) {
+            auto  residual = load_residual(pos, (i * BLOCK_THREADS + tx) * VEC_SIZE, scale);
+            DType weights[VEC_SIZE];
+#pragma unroll
+            for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+                weights[j] = residual[j];
+            }
+            sum_relu_q_minus_p += BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
+                                      .template Sum<VEC_SIZE>(weights);
+            __syncthreads();
+        }
+        if (tx == 0) {
+            temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+            temp_storage.sampled_id            = use_block ? target_vocab_size : target_vocab_size - 1;
+        }
         __syncthreads();
+        sum_relu_q_minus_p = temp_storage.block_aggregate.value;
+        if (!use_block || pos == 0 || log_scale == 0.0f) {
+            break;
+        }
+        // Stop with probability Z / (Z + 1 - h_pos); otherwise roll back
+        // one more token. Column pos-1 is independent of the full-block draw.
+        const float rollback_mass = -expm1f(log_scale);
+        if (uniform_samples[target_row + pos - 1] * (sum_relu_q_minus_p + rollback_mass) < sum_relu_q_minus_p) {
+            break;
+        }
+        --pos;
     }
-    if (tx == 0) {
-        temp_storage.block_aggregate.value = sum_relu_q_minus_p;
-    }
-    // init the first rejected token to (d - 1)
-    temp_storage.sampled_id = target_vocab_size - 1;
-    __syncthreads();
-    sum_relu_q_minus_p = temp_storage.block_aggregate.value;
-    // Bounded seeded sampling addresses acceptance by absolute position. Using
-    // pos+1 here would reuse this residual draw for the next round's first
-    // acceptance test, after the residual token has entered its history.
-    // The last column is never an acceptance slot and owns a separate domain.
-    // Preserve the historical uniform layout for unbounded callers.
+
+    // Block verification and bounded token verification reserve column K
+    // for the independent correction draw. Keep the legacy unbounded layout.
     const int residual_uniform_index =
-        valid_draft_lengths ? num_speculative_tokens : min(pos + 1, num_speculative_tokens);
-    DType u = uniform_samples[row_idx * (num_speculative_tokens + 1) + residual_uniform_index] * sum_relu_q_minus_p;
+        use_block || valid_draft_lengths ? num_speculative_tokens : min(pos + 1, num_speculative_tokens);
+    DType u = uniform_samples[target_row + residual_uniform_index] * sum_relu_q_minus_p;
+
+    if (use_block && u >= sum_relu_q_minus_p && sum_relu_q_minus_p > 0) {
+        // Rounding on a tiny residual can map a draw below one to the end
+        // of the CDF. Keep it inside positive support.
+        u = nextafterf(sum_relu_q_minus_p, 0.0f);
+    }
 
     DType aggregate_relu_q_minus_p(0);
-    for (uint32_t i = 0; i < flashinfer::ceil_div(target_vocab_size, BLOCK_THREADS * VEC_SIZE); ++i) {
-        q_vec.fill(DType(0));
-        p_vec.fill(DType(0));
-        if ((i * BLOCK_THREADS + tx) * VEC_SIZE < target_vocab_size) {
-            if (target_probs_point_mass) {
-                synthesizePointMassProbVec<VEC_SIZE>(q_vec, residual_target_id, (i * BLOCK_THREADS + tx) * VEC_SIZE);
-            } else {
-                q_vec.load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * target_vocab_size
-                           + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-            }
-            if (pos != num_speculative_tokens) {
-                // there is no draft_probs for the bonus token
-                if (draft_probs_point_mass) {
-                    synthesizePointMassProbVec<VEC_SIZE>(p_vec,
-                                                         draft_token_ids[row_idx * num_speculative_tokens + pos],
-                                                         (i * BLOCK_THREADS + tx) * VEC_SIZE);
-                } else {
-                    p_vec.load(draft_probs + (row_idx * num_speculative_tokens + pos) * target_vocab_size
-                               + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-                }
-            }
-        }
-
-        flashinfer::vec_t<DType, VEC_SIZE> relu_q_minus_p_vec;
-#pragma unroll
-        for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-            relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], DType(0));
-        }
+    for (uint32_t i = 0; i < tiles; ++i) {
+        auto relu_q_minus_p_vec = load_residual(pos, (i * BLOCK_THREADS + tx) * VEC_SIZE, scale);
 
         DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC, DType>(
             i,
@@ -498,20 +523,49 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
             aggregate_relu_q_minus_p,
             &temp_storage);
         if (aggregate_relu_q_minus_p > u) {
+            if (use_block && temp_storage.sampled_id == target_vocab_size) {
+                // Reduction and inclusive scan round in different orders. For a
+                // draw at the upper edge of this tile the scan can miss the
+                // crossing. Select its last positive entry, including for
+                // compact rows whose trailing candidates may have zero weight.
+                int last_positive = -1;
+#pragma unroll
+                for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+                    if (relu_q_minus_p_vec[j] > 0) {
+                        last_positive = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
+                    }
+                }
+                const int last = BlockReduce<int, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce_index)
+                                     .Reduce(last_positive, [](int a, int b) { return max(a, b); });
+                __syncthreads();
+                if (tx == 0) {
+                    temp_storage.sampled_id = last;
+                }
+            }
             break;
         }
     }
     __syncthreads();
     if (tx == 0) {
-        // set the first rejected token
+        if (use_block) {
+            output_accepted_token_num[row_idx] = pos + 1;
+            for (int i = 0; i < pos; ++i) {
+                row_output[i] = draft_token_ids[draft_row + i];
+            }
+        }
         const int sampled_id = temp_storage.sampled_id;
-        output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] =
-            target_candidate_ids ?
-                target_candidate_ids[(row_idx * (num_speculative_tokens + 1) + pos) * target_vocab_size + sampled_id] :
-                sampled_id;
+        if (use_block && (sampled_id < 0 || sampled_id >= target_vocab_size)) {
+            // A zero residual at a mandatory stop is unreachable in exact
+            // arithmetic. Recover with the already sampled target token.
+            row_output[pos] = target_token_ids[(target_row + pos + 1) * target_token_stride - 1];
+        } else {
+            row_output[pos] = target_candidate_ids ?
+                                  target_candidate_ids[(target_row + pos) * target_vocab_size + sampled_id] :
+                                  sampled_id;
+        }
         // pad remaining tokens with -1
         for (int p = pos + 1; p < num_speculative_tokens + 1; ++p) {
-            output_token_ids[row_idx * (num_speculative_tokens + 1) + p] = -1;
+            row_output[p] = -1;
         }
         if (finalize_outputs) {
             // This row's rejection outputs are final; fold the caller's
@@ -564,8 +618,8 @@ __global__ void remap_draft_topk_kernel(const int32_t* __restrict__ draft_candid
     constexpr unsigned kIndexMask        = (1u << kFingerprintShift) - 1u;
     constexpr int      kEmpty            = -1;
 
-    const int             row        = blockIdx.x;
-    const int             target_row = row + row / num_speculative_tokens;
+    const int64_t         row        = blockIdx.x;
+    const int64_t         target_row = row + row / num_speculative_tokens;
     const int             sampled_id = draft_token_ids[row];
     const unsigned        table_mask = static_cast<unsigned>(table_size - 1);
     const int32_t*        target_ids = target_candidate_ids + target_row * compact_width;
@@ -774,7 +828,8 @@ cudaError_t invokeRejectionSampling(DType*         draft_probs,
                                     const IdType*  target_candidate_ids,
                                     const DType*   accept_target_probs,
                                     const DType*   accept_draft_probs,
-                                    int32_t*       output_verified_draft_lengths) {
+                                    int32_t*       output_verified_draft_lengths,
+                                    bool           block_verification) {
     if (batch_size == 0) {
         return cudaSuccess;
     }
@@ -809,7 +864,10 @@ cudaError_t invokeRejectionSampling(DType*         draft_probs,
                     &output_verified_draft_lengths};
 
     DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
-        auto kernel = rejection_sampling_kernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE, false, DType, IdType>;
+        auto kernel =
+            block_verification && !draft_probs_point_mass && !target_probs_point_mass ?
+                rejection_sampling_kernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE, false, DType, IdType, true> :
+                rejection_sampling_kernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE, false, DType, IdType, false>;
         FLASHINFER_CUDA_CALL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
         FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
     });
@@ -839,7 +897,8 @@ cudaError_t invokeRejectionSampling(DType*         draft_probs,
                                                  const IdType*  target_candidate_ids,                                  \
                                                  const DType*   accept_target_probs,                                   \
                                                  const DType*   accept_draft_probs,                                    \
-                                                 int32_t*       output_verified_draft_lengths);
+                                                 int32_t*       output_verified_draft_lengths,                         \
+                                                 bool           block_verification);
 
 INSTANTIATE_REJECTION_SAMPLING(float, int);
 }  // namespace rtp_llm

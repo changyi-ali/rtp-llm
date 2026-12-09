@@ -514,6 +514,46 @@ TEST(DSparkSamplerTest, VerifiedLengthHostViewRetainsGraphSlotUntilReleased) {
     EXPECT_EQ(blocked.verified_draft_lengths_cpu.item<int32_t>(), steps);
 }
 
+TEST(DSparkSamplerTest, BlockVerificationSumsMappedDraftProbabilities) {
+    const c10::cuda::CUDAGuard guard(0);
+    const auto                 ints   = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+    const auto                 floats = ints.dtype(torch::kFloat32);
+    auto                       map    = torch::tensor({1, 1, 2}, ints.dtype(torch::kInt64));
+    for (const int vocab : {3, 4}) {
+        SCOPED_TRACE(vocab);
+        ModelConfig model;
+        model.max_seq_len                   = 64;
+        model.vocab_size                    = vocab;
+        auto input                          = std::make_shared<GenerateInput>();
+        input->input_ids                    = torch::tensor({2}, torch::kInt32);
+        input->generate_config              = std::make_shared<GenerateConfig>();
+        input->generate_config->top_k       = 0;
+        input->generate_config->do_sample   = true;
+        input->generate_config->random_seed = 1;
+        auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, ResourceContext{}, nullptr);
+
+        // Draft IDs 0 and 1 both propose target ID 1. Its true q is 1/2.
+        // The seeded full-block draw is above p(1)/q(1)=1/2, so the verifier
+        // must reject. Using either unmapped entry alone would accept.
+        ASSERT_GT(dsparkBlockUniformAt(1, stream->seqLength(), 0), 0.5f);
+        SamplerOutput draft, target;
+        draft.token_ids           = torch::ones({1, 1}, ints);
+        draft.all_probs           = torch::tensor({0.25f, 0.25f, 0.5f}, floats).view({1, 1, 3});
+        draft.valid_draft_lengths = torch::ones({1}, ints);
+        target.token_ids          = torch::tensor({1, 2}, ints).view({2, 1});
+        target.all_probs          = torch::zeros({1, 2, vocab}, floats);
+        target.all_probs[0][0].narrow(0, 0, 3).copy_(torch::tensor({0.25f, 0.25f, 0.5f}, floats));
+        target.all_probs[0][1][2] = 1;
+
+        SpeculativeSampler sampler(map, 1);
+        auto               output = sampler.forward({stream}, draft, target, true);
+        output.transfer_done_event->synchronize();
+        EXPECT_EQ(output.accept_len_cpu.item<int>(), 1);
+        EXPECT_EQ(output.accept_tokens_cpu[0][0].item<int>(), 0);
+        EXPECT_EQ(output.verified_draft_lengths_cpu.item<int>(), 1);
+    }
+}
+
 TEST(DSparkSamplerTest, EagerVerifiedLengthsShareAcceptanceTransferAndCountRejectedCandidates) {
     const c10::cuda::CUDAGuard guard(0);
     constexpr int              batch = 3, steps = 5, vocab = 4;

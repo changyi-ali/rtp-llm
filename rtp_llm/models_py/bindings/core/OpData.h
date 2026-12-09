@@ -461,6 +461,8 @@ struct RejectionSamplingParams {
     // Optional CUDA int32 [batch], written by the same rejection kernel.
     // Counts target-verified candidates L (or full gamma), before output clipping.
     torch::Tensor output_verified_draft_lengths_d;
+    // Joint prefix verification for stochastic CUDA drafts (Sun et al., Algorithm 2).
+    bool block_verification = false;
 };
 
 // One DSpARK draft step's fused distribution build:

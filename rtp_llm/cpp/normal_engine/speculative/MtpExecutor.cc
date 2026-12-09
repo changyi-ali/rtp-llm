@@ -984,6 +984,14 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     RTP_LLM_CHECK_WITH_INFO(params.sp_config.sp_dspark_verify_mode == "dense"
                                 || params.sp_config.sp_dspark_verify_mode == "packed",
                             "DSpARK verify mode must be dense or packed");
+    const auto& rejection_method = params.sp_config.sp_rejection_sample_method;
+    RTP_LLM_CHECK_WITH_INFO(rejection_method == "standard" || rejection_method == "block",
+                            "speculative rejection sample method must be standard or block");
+    // Serial MTP always proposes top-1; its point-mass drafts use token verification.
+    block_verification_ = rejection_method == "block" && is_dspark_;
+#if !USING_CUDA
+    RTP_LLM_CHECK_WITH_INFO(!block_verification_, "block verification requires CUDA");
+#endif
     const bool packed_verify_requested = params.sp_config.sp_dspark_verify_mode == "packed";
     // P seeds draft features but never verifies proposals. Keep the declared
     // P/D configuration (and remote cache identity) while disabling that work.
@@ -1032,9 +1040,10 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     RTP_LLM_LOG_INFO("[speculative decoding] vocab_size_ = %d, draft_vocab_size_ = %d", vocab_size_, draft_vocab_size_);
 
     if (is_dspark_) {
-        RTP_LLM_LOG_INFO("[dspark-config] verify_budget=%.17g verify_budget_mode=%s",
+        RTP_LLM_LOG_INFO("[dspark-config] verify_budget=%.17g verify_budget_mode=%s sp_rejection_sample_method=%s",
                          dspark_verify_budget_,
-                         params.sp_config.sp_dspark_verify_budget_mode.c_str());
+                         params.sp_config.sp_dspark_verify_budget_mode.c_str(),
+                         rejection_method.c_str());
         RTP_LLM_CHECK_WITH_INFO(params.parallelism_config.role_type == role_type_,
                                 "DSpARK role mismatch between parallelism config (%d) and PD separation config (%d)",
                                 static_cast<int>(params.parallelism_config.role_type),
@@ -2317,8 +2326,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                 target_logprobs = captureMtpTargetProbs(sampler_output, stream_groups.maxTopLogProbs());
             }
 
-            // rejection sampling
-            speculative_sampler_output = speculative_sampler_->forward(streams, draft_sampler_output, sampler_output);
+            // A logits processor may replace the token at its cap after verification.
+            // Keep sequential verification for batches subject to that override.
+            const bool verify_block = block_verification_ && !spec_logits_result->has_active_processor;
+            speculative_sampler_output =
+                speculative_sampler_->forward(streams, draft_sampler_output, sampler_output, verify_block);
             applySpecLogitsAcceptLenCap(
                 *spec_logits_result, sampler_output, speculative_sampler_output, batch_size, propose_step_);
         }
@@ -2999,11 +3011,8 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::prepareDSparkVerifyPlan(const StreamG
     //
     // A seeded stream takes the same bounded budget as every other stream. The
     // seed pins sampling, not the verification width: acceptance draws are
-    // keyed by (seed, absolute position) in SpeculativeSampler, so the budget
-    // cannot move a draw to a different position. Forcing such a batch to full
-    // width used to be the only way to keep a seed stable, and it also meant a
-    // single seeded request aborted the whole batch whenever the fixed budget
-    // bank had no full-width graph to replay.
+    // counter-based in SpeculativeSampler. Block verification also keys draws
+    // by the start of the round because it examines the rejected suffix.
     std::vector<std::pair<int64_t, int64_t>> identities;
     identities.reserve(stream_groups.size());
     for (const auto& stream : stream_groups.allStreams()) {

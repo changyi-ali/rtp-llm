@@ -197,6 +197,25 @@ class DSparkConfidenceArgumentsTest(TestCase):
         self.assertEqual(config.sp_dspark_verify_mode, "dense")
         self.assertEqual(config.sp_dspark_verify_budget_mode, "fixed")
 
+    def test_rejection_sample_method_configuration_and_pickle(self):
+        for args, env, method in (
+            ([], {}, "standard"),
+            ([], {"SP_REJECTION_SAMPLE_METHOD": "block"}, "block"),
+            (
+                ["--sp_rejection_sample_method", "block"],
+                {"SP_REJECTION_SAMPLE_METHOD": "standard"},
+                "block",
+            ),
+        ):
+            with self.subTest(args=args, env=env):
+                config = self.parse_config(args, env)
+                self.assertEqual(config.sp_rejection_sample_method, method)
+                self.assertEqual(
+                    len(config.__getstate__()), 17 if method == "standard" else 18
+                )
+                restored = pickle.loads(pickle.dumps(config))
+                self.assertEqual(restored.sp_rejection_sample_method, method)
+
     def test_cli_overrides_environment_and_survives_pickle(self):
         config = self.parse_config(
             [
@@ -300,14 +319,18 @@ class DSparkConfidenceArgumentsTest(TestCase):
         state = config.__getstate__()
         # Older pickles stored the budget as a Python int at index 14.
         self.assertIs(type(state[14]), int)
-        for size in (10, 11, 12, 15, 16):
+        for size in (10, 11, 12, 15, 16, 17):
             with self.subTest(size=size):
                 restored = type(config).__new__(type(config))
                 restored.__setstate__(state[:size])
                 self.assertEqual(
-                    restored.sp_dspark_verify_mode, "packed" if size == 16 else "dense"
+                    restored.sp_dspark_verify_mode, "packed" if size >= 16 else "dense"
                 )
-                self.assertEqual(restored.sp_dspark_verify_budget_mode, "fixed")
+                self.assertEqual(
+                    restored.sp_dspark_verify_budget_mode,
+                    "adaptive" if size >= 17 else "fixed",
+                )
+                self.assertEqual(restored.sp_rejection_sample_method, "standard")
                 self.assertEqual(
                     restored.sp_dspark_verify_budget, 2 if size >= 15 else -1
                 )
@@ -371,6 +394,7 @@ class DSparkConfidenceArgumentsTest(TestCase):
 
     def test_cli_and_environment_reject_invalid_mode_or_numeric_syntax(self):
         for name, value in (
+            ("sp_rejection_sample_method", "unknown"),
             ("sp_dspark_confidence_mode", "adaptive"),
             ("sp_dspark_verify_mode", "ragged"),
             ("sp_dspark_verify_budget_mode", "dynamic"),

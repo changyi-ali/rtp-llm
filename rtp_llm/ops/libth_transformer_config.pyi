@@ -1759,6 +1759,7 @@ class SpeculativeExecutionConfig:
     sp_dspark_verify_budget: float
     sp_dspark_verify_mode: str
     sp_dspark_verify_budget_mode: str
+    sp_rejection_sample_method: str
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:

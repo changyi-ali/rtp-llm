@@ -51,6 +51,19 @@ def init_speculative_decoding_group_args(parser, sp_config):
     )
 
     speculative_decoding_group.add_argument(
+        "--sp_rejection_sample_method",
+        env_name="SP_REJECTION_SAMPLE_METHOD",
+        bind_to=(sp_config, "sp_rejection_sample_method"),
+        type=str,
+        choices=["standard", "block"],
+        default="standard",
+        help=(
+            "Verify drafts token by token (standard) or jointly across stochastic "
+            "CUDA DSpARK proposals (block). Greedy drafts use standard verification."
+        ),
+    )
+
+    speculative_decoding_group.add_argument(
         "--sp_min_token_match",
         env_name="SP_MIN_TOKEN_MATCH",
         bind_to=(sp_config, "sp_min_token_match"),

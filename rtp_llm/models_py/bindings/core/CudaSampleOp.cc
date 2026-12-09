@@ -803,7 +803,8 @@ void rejectionSampling(const RejectionSamplingParams& params) {
         compact ? accept_target_probs.data_ptr<float>() : nullptr,
         compact ? accept_draft_probs.data_ptr<float>() : nullptr,
         params.output_verified_draft_lengths_d.defined() ? params.output_verified_draft_lengths_d.data_ptr<int32_t>() :
-                                                           nullptr));
+                                                           nullptr,
+        params.block_verification));
 }
 
 bool rejectionSamplingSupportsFinalize() {
@@ -1337,6 +1338,7 @@ namespace rtp_llm {
 void rejectionSampling(const RejectionSamplingParams& params) {
     RTP_LLM_CHECK_WITH_INFO(!params.valid_draft_lengths_d.defined(),
                             "bounded rejection sampling (valid_draft_lengths_d) is CUDA-only");
+    RTP_LLM_CHECK_WITH_INFO(!params.block_verification, "block verification requires CUDA");
     RTP_LLM_CHECK_WITH_INFO(!params.output_verified_draft_lengths_d.defined(),
                             "rejection verified-length payload is CUDA-only");
     auto config = validateRejectionSamplingParams(params);

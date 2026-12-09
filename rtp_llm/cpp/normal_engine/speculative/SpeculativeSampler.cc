@@ -998,12 +998,13 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraftEager(const torch::Tensor& ba
 
 SpeculativeSamplerOutput SpeculativeSampler::forward(const std::list<GenerateStreamPtr>& streams,
                                                      SamplerOutput&                      draft_sampler_output,
-                                                     SamplerOutput&                      target_sampler_output) {
+                                                     SamplerOutput&                      target_sampler_output,
+                                                     bool                                block_verification) {
     // TensorHolder release point (SpeculativeSampler): advances host tensors
     // staged for rejection sampling H2D in the previous forward.
     buffer_holder_.release();
     SpeculativeSamplerOutput sample_output;
-    batchSample(sample_output, streams, draft_sampler_output, target_sampler_output);
+    batchSample(sample_output, streams, draft_sampler_output, target_sampler_output, block_verification);
 
     return sample_output;
 }
@@ -1011,7 +1012,8 @@ SpeculativeSamplerOutput SpeculativeSampler::forward(const std::list<GenerateStr
 void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_output,
                                      const std::list<GenerateStreamPtr>& streams,
                                      SamplerOutput&                      draft_sampler_output,
-                                     SamplerOutput&                      target_sampler_output) const {
+                                     SamplerOutput&                      target_sampler_output,
+                                     bool                                block_verification) const {
     RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample");
     torch::Device target_device = getTorchCudaDevice();
 
@@ -1053,6 +1055,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     // (bit-identical to the matrix). target_token_probs stays defined with its
     // [B, steps+1, vocab] shape for the launch-config validation below.
     const bool target_probs_point_mass = target_sampler_output.token_ids_are_point_mass;
+    block_verification                 = block_verification && !draft_probs_point_mass && !target_probs_point_mass;
 
     buffer_holder_.hold_host(draft_token_ids);
     auto draft_token_ids_d_t = draft_token_ids.to(target_device, true);
@@ -1092,12 +1095,9 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     // Override per-stream uniform samples when random_seed is set, so acceptance
     // is reproducible for a fixed seed.
     //
-    // Bounded DSpARK verification keys those draws by (seed, absolute position)
-    // instead of a stateful generator: the budget decides per round how many
-    // draft positions are verified, so a generator draw would land on a
-    // different absolute position whenever the budget or the accepted prefix
-    // changed. Every other speculative path keeps the historical generator draw
-    // byte for byte.
+    // Bounded DSpARK uses counter-based draws so rebatching does not change
+    // them. Token verification keys acceptance by absolute position. Block
+    // verification keys each decision by round and slot to permit rollback.
     {
         struct SeededRow {
             int64_t  row;
@@ -1139,7 +1139,9 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
                 row_index[row]     = source.row;
                 for (int64_t position = 0; position < width; ++position) {
                     values[row * width + position] =
-                        dsparkRejectionUniformAt(source.seed, source.base_position, position, width - 1);
+                        block_verification && do_sample_ptr[source.row] ?
+                            dsparkBlockUniformAt(source.seed, source.base_position, position) :
+                            dsparkRejectionUniformAt(source.seed, source.base_position, position, width - 1);
                 }
             }
             buffer_holder_.hold_host(host);
@@ -1187,7 +1189,8 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
                                 || (draft_token_probs_d_t.defined() && draft_token_probs_d_t.dim() == 3),
                             "draft probabilities must be [B, steps, vocab] unless token ids define a point mass");
     if (!draft_probs_point_mass && !target_candidate_ids.defined()
-        && draft_token_probs_d_t.size(2) != target_token_probs_d_t.size(2)) {
+        && (draft_token_probs_d_t.size(2) != target_token_probs_d_t.size(2)
+            || (block_verification && d2t_map_.defined()))) {
         const int64_t target_vocab_size = target_token_probs_d_t.size(2);
         const int64_t num_spec          = draft_token_probs_d_t.size(1);
 
@@ -1211,8 +1214,14 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
 
         auto draft_probs_padding = draft_probs_padding_buffer_.narrow(0, 0, (int64_t)batch_size).narrow(1, 0, num_spec);
         draft_probs_padding.zero_();
-        draft_probs_padding.index_put_({torch::indexing::Slice(), torch::indexing::Slice(), d2t_map_},
-                                       draft_token_probs_d_t);
+        if (block_verification) {
+            // Several draft IDs may map to the same sampled target token.
+            const auto draft_ids = d2t_map_.narrow(0, 0, draft_token_probs_d_t.size(2));
+            draft_probs_padding.scatter_add_(2, draft_ids.expand_as(draft_token_probs_d_t), draft_token_probs_d_t);
+        } else {
+            draft_probs_padding.index_put_({torch::indexing::Slice(), torch::indexing::Slice(), d2t_map_},
+                                           draft_token_probs_d_t);
+        }
         draft_token_probs_d_t = draft_probs_padding;
     }
 
@@ -1235,6 +1244,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
             draft_candidate_ids,
             target_candidate_ids,
             verified_lengths_d,
+            block_verification,
         });
     }
 

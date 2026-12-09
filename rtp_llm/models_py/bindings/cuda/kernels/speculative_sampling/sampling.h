@@ -51,7 +51,9 @@ cudaError_t invokeRejectionSampling(DType*       draft_probs,
                                     // Optional [batch] output in the existing result payload.
                                     // Counts target-verified draft candidates, before rejection,
                                     // output caps or EOS/window clipping; no bonus token.
-                                    int32_t* output_verified_draft_lengths = nullptr);
+                                    int32_t* output_verified_draft_lengths = nullptr,
+                                    // Jointly verify stochastic draft prefixes (Sun et al., Algorithm 2).
+                                    bool block_verification = false);
 
 cudaError_t invokeRemapDraftTopk(const int32_t* draft_candidate_ids,
                                 const float* draft_probs,

@@ -1249,6 +1249,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("sp_dspark_verify_budget", &SpeculativeExecutionConfig::sp_dspark_verify_budget)
         .def_readwrite("sp_dspark_verify_mode", &SpeculativeExecutionConfig::sp_dspark_verify_mode)
         .def_readwrite("sp_dspark_verify_budget_mode", &SpeculativeExecutionConfig::sp_dspark_verify_budget_mode)
+        .def_readwrite("sp_rejection_sample_method", &SpeculativeExecutionConfig::sp_rejection_sample_method)
         .def("to_string", [](const SpeculativeExecutionConfig& self) { return self.to_string(); })
         .def(py::pickle(
             [](const SpeculativeExecutionConfig& self) {
@@ -1257,27 +1258,32 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (budget.attr("is_integer")().cast<bool>()) {
                     budget = py::int_(budget);
                 }
-                return py::make_tuple(self.model_type,
-                                      SpeculativeExecutionConfig::to_string(self.type),
-                                      self.sp_min_token_match,
-                                      self.sp_max_token_match,
-                                      self.tree_decode_config,
-                                      self.gen_num_per_cycle,
-                                      self.force_stream_sample,
-                                      self.force_score_context_attention,
-                                      self.quantization,
-                                      self.checkpoint_path,
-                                      self.sp_dspark_mask_token_id,
-                                      self.sp_dspark_sample_from_anchor,
-                                      self.sp_dspark_confidence_mode,
-                                      self.sp_dspark_confidence_temperature,
-                                      budget,
-                                      self.sp_dspark_verify_mode,
-                                      self.sp_dspark_verify_budget_mode);
+                py::tuple state = py::make_tuple(self.model_type,
+                                                 SpeculativeExecutionConfig::to_string(self.type),
+                                                 self.sp_min_token_match,
+                                                 self.sp_max_token_match,
+                                                 self.tree_decode_config,
+                                                 self.gen_num_per_cycle,
+                                                 self.force_stream_sample,
+                                                 self.force_score_context_attention,
+                                                 self.quantization,
+                                                 self.checkpoint_path,
+                                                 self.sp_dspark_mask_token_id,
+                                                 self.sp_dspark_sample_from_anchor,
+                                                 self.sp_dspark_confidence_mode,
+                                                 self.sp_dspark_confidence_temperature,
+                                                 budget,
+                                                 self.sp_dspark_verify_mode,
+                                                 self.sp_dspark_verify_budget_mode);
+                // Keep standard verification readable by workers expecting the 17-field state.
+                if (self.sp_rejection_sample_method != "standard") {
+                    state = state + py::make_tuple(self.sp_rejection_sample_method);
+                }
+                return state;
             },
             [](py::tuple t) {
                 if (t.size() != 10 && t.size() != 11 && t.size() != 12 && t.size() != 15 && t.size() != 16
-                    && t.size() != 17)
+                    && t.size() != 17 && t.size() != 18)
                     throw std::runtime_error("Invalid state!");
                 SpeculativeExecutionConfig c;
                 try {
@@ -1308,6 +1314,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                     if (t.size() >= 17) {
                         c.sp_dspark_verify_budget_mode = t[16].cast<std::string>();
+                    }
+                    if (t.size() >= 18) {
+                        c.sp_rejection_sample_method = t[17].cast<std::string>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("SpeculativeExecutionConfig unpickle error: ") + e.what());

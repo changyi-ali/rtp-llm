@@ -437,6 +437,7 @@ struct SpeculativeExecutionConfig {
     // fixed uses the configured budget; adaptive chooses it from historical
     // confidence and measured GPU round times before sampling the next round.
     std::string sp_dspark_verify_budget_mode = "fixed";
+    std::string sp_rejection_sample_method   = "standard";
     std::string to_string() const;
     size_t      speculativeReserveStep() const;
 
