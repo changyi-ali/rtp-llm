@@ -95,6 +95,16 @@ class GreenNetHandle:
 
 class GreenNetProvider:
 
+    def uploads_enabled(self) -> bool:
+        return False
+
+    async def upload_media(self, request_id, index, media, source, deadline):
+        """Upload a media preview without consulting or changing a safety verdict.
+
+        Return the image URL for access logging, or None for other media.
+        """
+        raise NotImplementedError
+
     def routing_approval(self, key, fields):
         return False
 

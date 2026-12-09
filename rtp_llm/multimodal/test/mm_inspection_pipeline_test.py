@@ -429,6 +429,114 @@ class InspectionPipelineTest(TestCase):
                     finally:
                         engine.stop()
 
+    def test_request_disabling_inspection_uploads_without_gating_or_approving(self):
+        engine = self._make_engine(SourceModel())
+        self._enable_access_log(engine)
+        started, release, logged = (threading.Event() for _ in range(3))
+        records = []
+
+        class Provider(SourceProvider):
+            def uploads_enabled(self):
+                return True
+
+            async def reinspect_cached(self, request, media):
+                return await self.submit_sources(
+                    request, media, [m.url.encode() for m in media]
+                )
+
+            async def upload_media(self, request_id, index, media, source, deadline):
+                self.request_ids.append((request_id, index))
+                started.set()
+                if not await asyncio.to_thread(release.wait, 10):
+                    raise TimeoutError()
+                if index == 1:
+                    raise RuntimeError("OSS unavailable")
+                return "oss://bucket/first.jpg"
+
+        provider = Provider(passed=False)
+        engine._inspection._greennet_provider = provider
+
+        def log(line):
+            records.append(json.loads(line))
+            logged.set()
+
+        engine._access_logger.logger.info.side_effect = log
+        media = [self._make_input(f"fake://image-{i}") for i in range(2)]
+        try:
+            engine._embed_with_greennet_sync(
+                media,
+                request_id=44,
+                external_request_id="req-off",
+                input_inspection_enabled=False,
+            )
+            self.assertTrue(started.wait(5))
+            self.assertFalse(logged.is_set())
+            release.set()
+            self.assertTrue(logged.wait(5))
+            self.assertCountEqual(
+                provider.request_ids, [("req-off", 0), ("req-off", 1)]
+            )
+            self.assertEqual(
+                records[0]["greennet_oss_urls"], ["oss://bucket/first.jpg", None]
+            )
+            self.assertFalse(provider.calls)
+            for m in media:
+                self.assertFalse(
+                    engine._embedding_cache.peek(m.cache_key()).greennet_passed
+                )
+            with self.assertRaises(FtRuntimeException):
+                engine._embed_with_greennet_sync(
+                    media[:1], input_inspection_enabled=True
+                )
+            self.assertTrue(provider.calls)
+        finally:
+            release.set()
+            engine.stop()
+
+    def test_unchecked_hash_producer_uploads_native_bytes_with_access_log_off(self):
+        uploaded = threading.Event()
+        observed = []
+        raw = b"original encoded image"
+
+        class Model(SourceModel):
+            @staticmethod
+            @accepts_source_bytes
+            def preprocess_input(mm_inputs, vit_config, *, prepared_sources, **kwargs):
+                return [m.url for m in mm_inputs]
+
+        class Provider(SourceProvider):
+            def uploads_enabled(self):
+                return True
+
+            async def upload_media(self, request_id, index, media, source, deadline):
+                observed.append((request_id, index, source))
+                uploaded.set()
+                return "oss://bucket/unused-by-log"
+
+        with patch.dict(os.environ, MM_NATIVE_MEDIA_NETWORK="0"):
+            engine = self._make_engine(Model())
+        engine.vit_config.disable_access_log = True
+        provider = engine._inspection._greennet_provider = Provider()
+        network = engine._media_network = MagicMock(config=engine.vit_config)
+        downloaded = concurrent.futures.Future()
+        downloaded.set_result((200, "", raw, False, 0, (0, 0, 0), 0.0))
+        network.image.return_value = downloaded
+        media = [self._make_input("https://example.com/image.jpg")]
+        try:
+            engine.get_embedding_result(
+                media, request_id=67, hashes_only=True, input_inspection_enabled=False
+            )
+            self.assertTrue(uploaded.wait(5))
+            engine.get_embedding_result(
+                media, request_id=67, input_inspection_enabled=False
+            )
+            self.assertEqual(observed, [("67", 0, raw)])
+            self.assertIs(observed[0][2], raw)
+            network.image.assert_called_once()
+            self.assertFalse(provider.calls)
+        finally:
+            engine.stop()
+
     def test_concurrent_async_access_ids_match_inspection(self):
         engine = self._make_engine(SourceModel())
         provider = SourceProvider()
@@ -500,7 +608,7 @@ class InspectionPipelineTest(TestCase):
                     try:
                         with self.assertRaises(FtRuntimeException) as raised:
                             engine.wait_greennet_verdict(
-                                [self._make_input("http://10.0.0.1/image.png")],
+                                [self._make_input("fake://preprocess-error")],
                                 timeout_ms=5000,
                                 request_id=92,
                             )
