@@ -408,6 +408,20 @@ TEST_F(KVCacheManagerTest, DsparkReleaseSelectsCompleteTerminalStateIndependentl
     restored.reset();
     EXPECT_EQ(f.refs(), baseline);
 
+    // Duplicate state block IDs alongside a truncated FULL prefix (end < latest)
+    // still cleanly publish the truncated FULL prefix without state blocks.
+    resource.mutableBlockIds(0, "swa").setAt(0, f.block("swa", 2));
+    resource.mutableBlockIds(0, "full").setAt(2, NULL_BLOCK_IDX);
+    auto truncated_with_dup = f.manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(truncated_with_dup);
+    EXPECT_EQ(truncated_with_dup->end, 8u);
+    EXPECT_EQ(truncated_with_dup->blocks.at("state"), (BlockIndicesType(2, NULL_BLOCK_IDX)));
+    EXPECT_EQ(truncated_with_dup->blocks.at("swa"), (BlockIndicesType(2, NULL_BLOCK_IDX)));
+    truncated_with_dup.reset();
+    EXPECT_EQ(f.refs(), baseline);
+    resource.mutableBlockIds(0, "swa").setAt(0, f.block("swa", 0));
+    resource.mutableBlockIds(0, "full").setAt(2, f.block("full", 2));
+
     std::shared_ptr<StorageCompletionAdmission> admission;
     EXPECT_FALSE(f.manager->retainReleasedDSparkPages(resource, &admission));
     EXPECT_FALSE(admission);
@@ -508,12 +522,19 @@ TEST_F(KVCacheManagerTest, ReleaseSupportsPostSwapLinearPublicationAndGuardsBoun
     duplicate_linear.reset();
     resource.mutableBlockIds(0, "linear").setAt(0, linear_blocks[0]);
 
-    // Backfilled LINEAR hole cannot publish terminal state.
+    // Backfilled LINEAR hole on any slot (target or non-target) invalidates recurrent state.
     resource.dspark_state_backfills["linear"][2] = 12;
     auto backfilled = manager->retainReleasedDSparkPages(resource);
     ASSERT_TRUE(backfilled);
     EXPECT_EQ(backfilled->blocks.at("linear"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
     backfilled.reset();
+    resource.dspark_state_backfills.clear();
+
+    resource.dspark_state_backfills["linear"][1] = 8;
+    auto earlier_backfilled = manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(earlier_backfilled);
+    EXPECT_EQ(earlier_backfilled->blocks.at("linear"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    earlier_backfilled.reset();
 }
 
 TEST_F(KVCacheManagerTest, OrdinaryHostMapCaptureUsesTheSameNativePagesAndPreservesEarlierState) {

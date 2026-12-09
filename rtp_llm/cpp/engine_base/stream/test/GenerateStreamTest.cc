@@ -518,17 +518,29 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             stream->releaseResource();
         }
 
-        // 2. When a speculative step overflows seq_size_per_block, LINEAR state is marked invalid.
+        // 2. When a speculative step overflows seq_size_per_block, LINEAR state is marked invalid
+        // and omitted by retainReleasedDSparkPages while keeping the FULL prefix.
         {
+            auto hybrid_config = test::makeSimpleHybridMhaCacheConfig(
+                /*layer_num=*/4, /*block_num=*/16, /*tokens_per_block=*/2, rtp_llm::DataType::TYPE_INT8);
+            ParallelismConfig parallel;
+            parallel.role_type = RoleType::DECODE;
+            parallel.prefill_cp_config.prefill_cp_size = 1;
+            auto manager = std::make_shared<KVCacheManager>(hybrid_config, false, nullptr, KVCacheConfig{}, parallel);
+            ASSERT_TRUE(manager->init());
+
             auto builder = GenerateStreamBuilder();
             ResourceContext context;
             context.role_type = RoleType::DECODE;
-            context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
-            ASSERT_TRUE(context.cache_manager->init());
+            context.cache_manager = manager;
 
             auto stream = builder.createContextStream({1, 2, 3}, nullptr, context);
             stream->generateConfig()->max_new_tokens = 10;
             stream->generateConfig()->stop_words_list = {{18}};
+            stream->setReserveStep(4);
+            ASSERT_TRUE(stream->initKVBlock().ok());
+            stream->setIsContextStream(false);
+            ASSERT_TRUE(stream->incrKVBlock().ok());
             stream->generate_status_->status.store(StreamState::RUNNING);
             auto output = std::make_shared<SpeculativeExecutorStreamOutput>();
             output->tokens = torch::zeros({1, 1}, torch::kInt32);
@@ -546,6 +558,163 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
             EXPECT_EQ(*resource.dspark_release_computed_end, 4u);
             EXPECT_TRUE(resource.dspark_release_linear_state_invalid);
+
+            auto endpoint = manager->retainReleasedDSparkPages(resource);
+            ASSERT_TRUE(endpoint);
+            EXPECT_EQ(endpoint->end, 4u);
+            EXPECT_EQ(endpoint->blocks.at("linear"), (BlockIndicesType(2, NULL_BLOCK_IDX)));
+            endpoint.reset();
+            stream->releaseResource();
+        }
+
+        // 2b. maxTokenNum clipping raw GPU acceptance (> seq_size_per_block) to <= seq_size_per_block,
+        // 1, or 0 still invalidates LINEAR release so async Round N+1 overwrites cannot leak.
+        for (const int max_new_tokens : {2, 1, 0}) {
+            SCOPED_TRACE(::testing::Message() << "clipped max_new_tokens=" << max_new_tokens);
+            auto hybrid_config = test::makeSimpleHybridMhaCacheConfig(
+                /*layer_num=*/4, /*block_num=*/24, /*tokens_per_block=*/2, rtp_llm::DataType::TYPE_INT8);
+            ParallelismConfig parallel;
+            parallel.role_type = RoleType::DECODE;
+            parallel.prefill_cp_config.prefill_cp_size = 1;
+            auto manager = std::make_shared<KVCacheManager>(hybrid_config, false, nullptr, KVCacheConfig{}, parallel);
+            ASSERT_TRUE(manager->init());
+
+            auto builder = GenerateStreamBuilder();
+            ResourceContext context;
+            context.role_type = RoleType::DECODE;
+            context.cache_manager = manager;
+
+            auto stream = builder.createContextStream({1, 2, 3}, nullptr, context);
+            stream->generateConfig()->max_new_tokens = max_new_tokens;
+            stream->setReserveStep(6);
+            ASSERT_TRUE(stream->initKVBlock().ok());
+            stream->setIsContextStream(false);
+            ASSERT_TRUE(stream->incrKVBlock().ok());
+            stream->generate_status_->status.store(StreamState::RUNNING);
+            auto output = std::make_shared<SpeculativeExecutorStreamOutput>();
+            output->tokens = torch::zeros({1, 1}, torch::kInt32);
+            stream->setSPOutputBuffer(output);
+
+            auto& resource = stream->kvCacheMutable();
+            resource.dspark_decode_publication_unit = 2;
+
+            // GPU accepted 4 tokens (> seq_size_per_block=2), while host clips to 2, 1, or 0.
+            StreamSpecUpdateInfo completion{
+                torch::tensor(std::vector<int>{17, 18, 19, 20}, torch::kInt32).unsqueeze(0), 4, -1, {}, {}};
+            stream->specUpdate(completion);
+            ASSERT_FALSE(stream->hasError());
+            EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
+            EXPECT_EQ(stream->seqLength(), 3 + max_new_tokens);
+            EXPECT_TRUE(resource.dspark_release_linear_state_invalid);
+            if (max_new_tokens >= 1) {
+                ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
+                auto endpoint = manager->retainReleasedDSparkPages(resource);
+                ASSERT_TRUE(endpoint);
+                EXPECT_EQ(endpoint->blocks.at("linear"),
+                          (BlockIndicesType(endpoint->end / 2, NULL_BLOCK_IDX)));
+                endpoint.reset();
+            }
+            stream->releaseResource();
+        }
+
+        // 2c. maxTokenNum clipping when raw GPU acceptance <= seq_size_per_block preserves LINEAR state.
+        {
+            auto hybrid_config = test::makeSimpleHybridMhaCacheConfig(
+                /*layer_num=*/4, /*block_num=*/24, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_INT8);
+            ParallelismConfig parallel;
+            parallel.role_type = RoleType::DECODE;
+            parallel.prefill_cp_config.prefill_cp_size = 1;
+            auto manager = std::make_shared<KVCacheManager>(hybrid_config, false, nullptr, KVCacheConfig{}, parallel);
+            ASSERT_TRUE(manager->init());
+
+            auto builder = GenerateStreamBuilder();
+            ResourceContext context;
+            context.role_type = RoleType::DECODE;
+            context.cache_manager = manager;
+
+            auto stream = builder.createContextStream({1, 2, 3}, nullptr, context);
+            stream->generateConfig()->max_new_tokens = 2;
+            stream->setReserveStep(4);
+            ASSERT_TRUE(stream->initKVBlock().ok());
+            stream->setIsContextStream(false);
+            ASSERT_TRUE(stream->incrKVBlock().ok());
+            stream->generate_status_->status.store(StreamState::RUNNING);
+            auto output = std::make_shared<SpeculativeExecutorStreamOutput>();
+            output->tokens = torch::zeros({1, 1}, torch::kInt32);
+            stream->setSPOutputBuffer(output);
+
+            auto& resource = stream->kvCacheMutable();
+            resource.dspark_decode_publication_unit = 4;
+            ASSERT_GE(resource.blocks(0, "linear").size(), 2u);
+            const auto s4_block = resource.blocks(0, "linear")[1];
+            ASSERT_GT(s4_block, 0);
+
+            StreamSpecUpdateInfo completion{
+                torch::tensor(std::vector<int>{17, 18, 19}, torch::kInt32).unsqueeze(0), 3, -1, {}, {}};
+            stream->specUpdate(completion);
+            ASSERT_FALSE(stream->hasError());
+            EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
+            EXPECT_EQ(stream->seqLength(), 5);
+            ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
+            EXPECT_EQ(*resource.dspark_release_computed_end, 4u);
+            EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
+
+            auto endpoint = manager->retainReleasedDSparkPages(resource);
+            ASSERT_TRUE(endpoint);
+            EXPECT_EQ(endpoint->end, 4u);
+            EXPECT_EQ(endpoint->blocks.at("linear"), (BlockIndicesType{s4_block}));
+            endpoint.reset();
+            stream->releaseResource();
+        }
+
+        // 2d. Late force_update_info after dspark_release_computed_end is locked invalidates LINEAR
+        // if it swaps the frozen LINEAR block table.
+        {
+            auto hybrid_config = test::makeSimpleHybridMhaCacheConfig(
+                /*layer_num=*/4, /*block_num=*/24, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_INT8);
+            ParallelismConfig parallel;
+            parallel.role_type = RoleType::DECODE;
+            parallel.prefill_cp_config.prefill_cp_size = 1;
+            auto manager = std::make_shared<KVCacheManager>(hybrid_config, false, nullptr, KVCacheConfig{}, parallel);
+            ASSERT_TRUE(manager->init());
+
+            auto builder = GenerateStreamBuilder();
+            ResourceContext context;
+            context.role_type = RoleType::DECODE;
+            context.cache_manager = manager;
+
+            auto stream = builder.createContextStream({1, 2, 3}, nullptr, context);
+            stream->generateConfig()->max_new_tokens = 10;
+            stream->generateConfig()->stop_words_list = {{18}};
+            stream->setReserveStep(4);
+            ASSERT_TRUE(stream->initKVBlock().ok());
+            stream->setIsContextStream(false);
+            ASSERT_TRUE(stream->incrKVBlock().ok());
+            stream->generate_status_->status.store(StreamState::RUNNING);
+            auto output = std::make_shared<SpeculativeExecutorStreamOutput>();
+            output->tokens = torch::zeros({1, 1}, torch::kInt32);
+            stream->setSPOutputBuffer(output);
+
+            auto& resource = stream->kvCacheMutable();
+            resource.dspark_decode_publication_unit = 4;
+
+            StreamSpecUpdateInfo completion{
+                torch::tensor(std::vector<int>{17, 18, 19}, torch::kInt32).unsqueeze(0), 3, -1, {}, {}};
+            stream->specUpdate(completion);
+            ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
+            EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
+
+            StreamSpecUpdateInfo forced_late{
+                torch::tensor(std::vector<int>{20, 21}, torch::kInt32).unsqueeze(0), 2, -1, {}, {}};
+            forced_late.force_update_info = true;
+            stream->specUpdate(forced_late);
+            EXPECT_TRUE(resource.dspark_release_linear_state_invalid);
+
+            auto endpoint = manager->retainReleasedDSparkPages(resource);
+            ASSERT_TRUE(endpoint);
+            EXPECT_EQ(endpoint->blocks.at("linear"), (BlockIndicesType{NULL_BLOCK_IDX}));
+            endpoint.reset();
+            stream->releaseResource();
         }
 
         // 3. One-token blocks use identity swap slots, so multi-token acceptance preserves LINEAR state.
@@ -588,6 +757,15 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
             EXPECT_EQ(stream->seqLength(), 4);
             ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
+            EXPECT_EQ(*resource.dspark_release_computed_end, 3u);
+            EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
+            EXPECT_EQ(resource.blocks(0, "linear")[2], s3_block);
+
+            // Forced updates on 1-token identity blocks keep swaps as identities and preserve state.
+            StreamSpecUpdateInfo forced_late{
+                torch::tensor(std::vector<int>{20, 21}, torch::kInt32).unsqueeze(0), 2, -1, {}, {}};
+            forced_late.force_update_info = true;
+            stream->specUpdate(forced_late);
             EXPECT_EQ(*resource.dspark_release_computed_end, 3u);
             EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
             EXPECT_EQ(resource.blocks(0, "linear")[2], s3_block);

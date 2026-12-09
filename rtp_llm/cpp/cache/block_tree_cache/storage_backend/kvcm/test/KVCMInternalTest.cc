@@ -945,6 +945,31 @@ TEST(KVCMInternalTest, BufferMemoryTypeFollowsBackingStorage) {
     EXPECT_EQ(buffers.front().iovs.front().base, storage.data());
 }
 
+TEST(KVCMInternalTest, FullOtherPolicyRegistersFullOnlyMaskWithLinearAndUnboundedSwa) {
+    auto full_a = makeGroup("full_a", 0, CacheGroupType::FULL);
+    auto full_b = makeGroup("full_b", 1, CacheGroupType::FULL);
+    auto swa    = makeGroup("swa", 2, CacheGroupType::SWA);
+    auto linear = makeGroup("linear", 3, CacheGroupType::LINEAR);
+    swa.policy.enable_prefix_reuse    = true;
+    swa.policy.sliding_window_size    = 0;
+    linear.policy.enable_prefix_reuse = true;
+    auto topology = CacheTopology::create(
+        {full_a, full_b, swa, linear},
+        {{0, {"full_a"}}, {1, {"full_b"}}, {2, {"swa"}}, {3, {"linear"}}});
+    FullLinearLayerGroupPolicy policy(
+        *topology, unusedResolver(), {"full_a", "full_b"}, {"swa", "linear"});
+    ASSERT_TRUE(policy.init());
+
+    GroupPolicy::LocationSpecGroups locations;
+    ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/1, locations, "OtherModel", false));
+    ASSERT_TRUE(locations.count("Ffull_aFfull_b"));
+
+    const std::vector<StorageBlockHandle> full_only_handles{{"full_a", 1}, {"full_b", 1}};
+    std::vector<std::string> selected;
+    ASSERT_TRUE(policy.getNeedWriteGroups(makeStorageRequest({full_only_handles}), 1, selected));
+    EXPECT_EQ(selected, (std::vector<std::string>{"Ffull_aFfull_b"}));
+}
+
 TEST(KVCMInternalTest, RejectsInvalidGroupModeInputs) {
     auto topology = CacheTopology::create(
         {makeGroup("full", 0, CacheGroupType::FULL), makeGroup("linear", 1, CacheGroupType::LINEAR)},

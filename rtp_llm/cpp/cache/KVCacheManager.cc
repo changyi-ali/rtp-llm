@@ -21,6 +21,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
@@ -1051,7 +1052,6 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
     const size_t canonical = config_.seq_size_per_block * (parallelism_config_.prefill_cp_config.kv_cache_sharded
         ? parallelism_config_.prefill_cp_config.prefill_cp_size : 1);
     std::unordered_map<std::string, std::vector<size_t>> state_slots;
-    std::vector<bool> duplicate_state_row(tags.size(), false);
     for (size_t group = 0; group < tags.size(); ++group) {
         const auto& spec = config_.topology().group(tags[group]);
         if (!spec.policy.enable_prefix_reuse) continue;
@@ -1063,23 +1063,6 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
         } else if (spec.policy.group_type == CacheGroupType::SWA
                    || spec.policy.group_type == CacheGroupType::LINEAR) {
             state_slots.try_emplace(tags[group]);
-            const auto row = resource.groupBlockIds(0, tags[group]);
-            if (row) {
-                std::unordered_set<BlockIdxType> seen;
-                for (size_t slot = 0; slot < row->blocksNum(); ++slot) {
-                    const auto block = row->blocks()[slot];
-                    if (block > 0 && !seen.insert(block).second) {
-                        duplicate_state_row[group] = true;
-                        RTP_LLM_LOG_WARNING(
-                            "DSpark decode release rejected state publication for group=%s due to duplicate "
-                            "physical block=%lld at slot=%zu",
-                            tags[group].c_str(),
-                            static_cast<long long>(block),
-                            slot);
-                        break;
-                    }
-                }
-            }
         } else {
             return {};
         }
@@ -1090,6 +1073,7 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
     // source checkpoint. Publish state only for the terminal aligned checkpoint.
     if (end == latest) {
         std::vector<std::pair<size_t, size_t>> candidate;
+        std::vector<BlockIdxType> non_zero_blocks;
         bool complete = true;
         const size_t count = end / canonical;
         for (size_t group = 0; group < tags.size() && complete; ++group) {
@@ -1097,13 +1081,35 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
             if (!state_slots.count(tag)) continue;
             const auto& spec = config_.topology().group(tag);
             const bool is_linear = spec.policy.group_type == CacheGroupType::LINEAR;
-            if (duplicate_state_row[group] || (is_linear && resource.dspark_release_linear_state_invalid)) {
+            if (is_linear && resource.dspark_release_linear_state_invalid) {
                 complete = false;
                 break;
             }
+            const auto backfills = resource.dspark_state_backfills.find(tag);
+            if (is_linear && backfills != resource.dspark_state_backfills.end() && !backfills->second.empty()) {
+                complete = false;
+                break;
+            }
+            const auto row = resource.groupBlockIds(0, tag);
+            if (row) {
+                non_zero_blocks.clear();
+                for (const auto block : row->blocks()) {
+                    if (block > 0) non_zero_blocks.push_back(block);
+                }
+                std::sort(non_zero_blocks.begin(), non_zero_blocks.end());
+                const auto dup = std::adjacent_find(non_zero_blocks.begin(), non_zero_blocks.end());
+                if (dup != non_zero_blocks.end()) {
+                    RTP_LLM_LOG_WARNING(
+                        "DSpark decode release rejected state publication for group=%s due to duplicate "
+                        "physical block=%lld",
+                        tag.c_str(),
+                        static_cast<long long>(*dup));
+                    complete = false;
+                    break;
+                }
+            }
             const auto span = spec.seqSizePerBlock();
             const size_t required = std::min(count, spec.reuseBlockCount(count));
-            const auto backfills = resource.dspark_state_backfills.find(tag);
             for (size_t key = count - required; key < count; ++key) {
                 const size_t checkpoint = (key + 1) * canonical;
                 if (checkpoint % span) {
@@ -1128,7 +1134,7 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
                         break;
                     }
                 }
-                if (backfills != resource.dspark_state_backfills.end()) {
+                if (!is_linear && backfills != resource.dspark_state_backfills.end()) {
                     const auto replacement = backfills->second.find(slot);
                     if (replacement != backfills->second.end() && replacement->second > checkpoint - window) {
                         complete = false;

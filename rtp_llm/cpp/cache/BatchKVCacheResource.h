@@ -331,8 +331,9 @@ public:
     std::unordered_map<std::string, std::unordered_map<size_t, size_t>> dspark_state_backfills;
     std::shared_ptr<StorageCompletionAdmission> dspark_release_admission;
     bool dspark_release_provenance_lost = false;
-    // Sticky guard: true if a speculative swap before final release exceeded seq_size_per_block
-    // tokens in one step (seq_size_per_block == 1 is an identity layout and is exempt).
+    // Sticky guard: true if a speculative step exceeded seq_size_per_block (>1) tokens
+    // using raw GPU or host counts, saw seq_size_per_block <= 0, or performed a forced
+    // speculative swap after dspark_release_computed_end was locked.
     bool dspark_release_linear_state_invalid = false;
 
     // Scheduler-owned idempotency only. Payloads stay in their native GPU pools;

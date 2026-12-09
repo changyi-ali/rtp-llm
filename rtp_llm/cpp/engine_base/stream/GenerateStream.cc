@@ -1660,9 +1660,10 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
         const_cast<torch::Tensor&>(new_tokens).zero_();
     }
 
-    const int old_seq_length = seqLength();
-    auto      num_new_tokens = update_info.num_new_tokens;
-    int       cur_cached_len = seqLength() - 1;
+    const int old_seq_length       = seqLength();
+    const int raw_accept_token_num = update_info.num_new_tokens;
+    auto      num_new_tokens       = update_info.num_new_tokens;
+    int       cur_cached_len       = seqLength() - 1;
 
     int error_token_id = 0;
     if (!complete_token_ids_->update(new_tokens,
@@ -1690,6 +1691,22 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     if (auto error = updateLogitProcessorStatus(new_tokens, accept_token_num); error.has_value()) {
         reportEventWithoutLock(StreamEvents::Error, error->code(), error->ToString());
         return;
+    }
+
+    // Check raw GPU acceptance as well as host-clipped counts before any block swap:
+    // CompleteTokenIds::update() may clamp num_new_tokens to maxTokenNum(), whereas the GPU
+    // advanceLinearCacheBlockTable permutes using the unclipped GPU accept count. Also reject
+    // forced speculative swaps (seq_size_per_block > 1) once dspark_release_computed_end is locked.
+    const int max_step_accept = std::max(accept_token_num, raw_accept_token_num);
+    if (max_step_accept > 1 && stream_cache_resource_ && resourceContext().cache_manager) {
+        const int  seq_size_per_block = seqSizePerBlock();
+        const bool blocks_overflow_or_invalid =
+            seq_size_per_block <= 0 || (seq_size_per_block > 1 && max_step_accept > seq_size_per_block);
+        const bool forced_post_freeze_swap =
+            kvCache().dspark_release_computed_end.has_value() && seq_size_per_block > 1 && accept_token_num > 1;
+        if (blocks_overflow_or_invalid || forced_post_freeze_swap) {
+            kvCacheMutable().dspark_release_linear_state_invalid = true;
+        }
     }
 
     if (update_info.speculative_propose_step > 0) {
@@ -1740,31 +1757,35 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
         }
 
         // for spec-decode linear attention, we need to adjust cache blocks
-        if (accept_token_num > 1 && stream_cache_resource_) {
+        if (accept_token_num > 1 && stream_cache_resource_ && resourceContext().cache_manager) {
             int seq_size_per_block = seqSizePerBlock();
-            if (!kvCache().dspark_release_computed_end
-                && (seq_size_per_block <= 0 || (seq_size_per_block > 1 && accept_token_num > seq_size_per_block))) {
-                kvCacheMutable().dspark_release_linear_state_invalid = true;
+            if (seq_size_per_block > 0) {
+                // 1. swap cache blocks of accept tokens to corresponding blocks
+                auto [cached_src_block_idx, cached_des_block_idx] =
+                    getCachedTokenBlockSwapIdx(cur_cached_len, nxt_cached_len, seq_size_per_block);
+                stream_cache_resource_->swapLinearBlocks(0, cached_src_block_idx, cached_des_block_idx);
+
+                // 2. swap final block of accept tokens to the next sequence block
+                auto [src_block_idx, des_block_idx] =
+                    getFinalTokenBlockSwapIdx(cur_cached_len, nxt_cached_len, seq_size_per_block);
+                stream_cache_resource_->swapLinearBlocks(0, src_block_idx, des_block_idx);
+
+                RTP_LLM_LOG_DEBUG("[stream %s (%d -> %d)] swap cache blocks: %d -> %d, %d -> %d",
+                                  streamLogTag().c_str(),
+                                  cur_cached_len + 1,
+                                  nxt_cached_len + 1,
+                                  cached_src_block_idx,
+                                  cached_des_block_idx,
+                                  src_block_idx,
+                                  des_block_idx);
+            } else {
+                RTP_LLM_LOG_WARNING(
+                    "[stream %s (%d -> %d)] skip linear block swap due to invalid seq_size_per_block=%d",
+                    streamLogTag().c_str(),
+                    cur_cached_len + 1,
+                    nxt_cached_len + 1,
+                    seq_size_per_block);
             }
-
-            // 1. swap cache blocks of accept tokens to corresponding blocks
-            auto [cached_src_block_idx, cached_des_block_idx] =
-                getCachedTokenBlockSwapIdx(cur_cached_len, nxt_cached_len, seq_size_per_block);
-            stream_cache_resource_->swapLinearBlocks(0, cached_src_block_idx, cached_des_block_idx);
-
-            // 2. swap final block of accept tokens to the next sequence block
-            auto [src_block_idx, des_block_idx] =
-                getFinalTokenBlockSwapIdx(cur_cached_len, nxt_cached_len, seq_size_per_block);
-            stream_cache_resource_->swapLinearBlocks(0, src_block_idx, des_block_idx);
-
-            RTP_LLM_LOG_DEBUG("[stream %s (%d -> %d)] swap cache blocks: %d -> %d, %d -> %d",
-                              streamLogTag().c_str(),
-                              cur_cached_len + 1,
-                              nxt_cached_len + 1,
-                              cached_src_block_idx,
-                              cached_des_block_idx,
-                              src_block_idx,
-                              des_block_idx);
         } else {
             RTP_LLM_LOG_DEBUG("[stream %s (%d -> %d)] no swap cache blocks",
                               streamLogTag().c_str(),
