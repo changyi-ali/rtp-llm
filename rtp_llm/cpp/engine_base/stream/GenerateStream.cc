@@ -1547,10 +1547,12 @@ size_t GenerateStream::maxTokenNum() const {
         reserve_tokens = std::max(reserve_tokens, sp_reserve_tokens);
     }
 
-    const auto max_token_num_by_seq_len  = max_seq_len_ > reserve_tokens ? max_seq_len_ - reserve_tokens : 0;
-    const auto max_token_num_by_generate = static_cast<size_t>(generate_input_->generate_config->max_new_tokens)
-                                           + static_cast<size_t>(generate_input_->inputLength());
-    return std::min(max_token_num_by_seq_len, max_token_num_by_generate);
+    const auto input_length       = static_cast<size_t>(inputLength());
+    const auto reserved_seq_limit = maxSeqLen() > reserve_tokens ? maxSeqLen() - reserve_tokens : 0;
+    // The prefill token needs no further speculative step when it finishes the request.
+    const auto first_token_limit = std::min(maxSeqLen(), input_length + 1);
+    const auto requested_limit   = input_length + static_cast<size_t>(generateConfig()->max_new_tokens);
+    return std::min(requested_limit, std::max(reserved_seq_limit, first_token_limit));
 }
 
 bool GenerateStream::needFinish() {

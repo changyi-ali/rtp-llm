@@ -100,8 +100,8 @@ TEST(GenerateInputTest, PrefixStillRejectsRawMultimodalInputWithoutSidecarOrText
 
 class GenerateStreamBuilder {
 public:
-    GenerateStreamBuilder() {
-        model_config_.max_seq_len = 2048;
+    explicit GenerateStreamBuilder(int max_seq_len = 2048) {
+        model_config_.max_seq_len = max_seq_len;
         model_config_.vocab_size  = 1024;
     }
 
@@ -1567,6 +1567,37 @@ TEST_F(GenerateStreamTest, testSpeculativeMaxLengthUsesGreaterConfiguredAndAsync
     // seven-token window for gamma=3.
     stream->setReserveStep(4);
     EXPECT_EQ(stream->maxTokenNum(), 2041);
+}
+
+TEST_F(GenerateStreamTest, speculativeBoundaryReturnsFirstTokenBeforeCompletion) {
+    constexpr int reserve      = 15;
+    constexpr int max_seq_len  = 24;
+    constexpr int input_length = max_seq_len - reserve;
+
+    GenerateStreamBuilder builder(max_seq_len);
+    for (const int max_new_tokens : {1, 4}) {
+        SCOPED_TRACE(max_new_tokens);
+        auto config            = std::make_shared<GenerateConfig>();
+        config->max_new_tokens = max_new_tokens;
+        auto stream            = builder.createContextStream(std::vector<int>(input_length, 1), config);
+        stream->generate_status_->status.store(StreamState::RUNNING);
+        stream->setReserveStep(reserve);
+
+        updateOneToken(stream, 42);
+        auto output = stream->nextOutput(1);
+        ASSERT_TRUE(output.ok()) << output.status().ToString();
+        ASSERT_EQ(output.value().generate_outputs.size(), 1);
+        const auto& result = output.value().generate_outputs.front();
+        ASSERT_EQ(result.output_ids.numel(), 1);
+        EXPECT_EQ(result.output_ids.item<int32_t>(), 42);
+        EXPECT_TRUE(result.finished);
+        EXPECT_EQ(result.aux_info.input_len, input_length);
+        EXPECT_EQ(result.aux_info.output_len, 1);
+        EXPECT_EQ(stream->reserveStep(), reserve);
+        auto done = stream->nextOutput(1);
+        ASSERT_FALSE(done.ok());
+        EXPECT_EQ(done.status().code(), ErrorCode::FINISHED);
+    }
 }
 
 // clearMtpAsyncDeviceState rejects stale epochs. A worker that
