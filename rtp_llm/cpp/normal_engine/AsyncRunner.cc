@@ -47,6 +47,13 @@ void AsyncRunner::sync(const torch::Stream& wait_stream) {
     event_.block(wait_stream);
 }
 
+std::exception_ptr AsyncRunner::waitForHostCompletion() {
+    RTP_LLM_PROFILE_SCOPE("async_runner.wait_for_host_completion");
+    std::unique_lock<std::mutex> lk(mutex_);
+    cv_done_.wait(lk, [this] { return task_done_; });
+    return std::exchange(pending_exception_, nullptr);
+}
+
 void AsyncRunner::rethrowPendingExceptionIfAny(std::unique_lock<std::mutex>& lk) {
     if (!pending_exception_) {
         return;

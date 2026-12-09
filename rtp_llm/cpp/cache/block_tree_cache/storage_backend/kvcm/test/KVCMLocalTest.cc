@@ -1458,11 +1458,7 @@ TEST(KVCMLocalTest, DsparkDecodeAdmitsNativeCacheTagsAndRejectsIncompleteDraftCo
                 EXPECT_FALSE(resource.decode_endpoint);
                 EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, _, _)).Times(0);
                 EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(0);
-                for (size_t attempt = 1; attempt <= 3; ++attempt) {
-                    EXPECT_TRUE(backend.backend->captureCompletedDecode(resource, 8));
-                    EXPECT_EQ(resource.decodePublicationAttempts(), std::min(attempt, size_t{2}));
-                    EXPECT_FALSE(resource.decodeCompletionSubmitted());
-                }
+                EXPECT_TRUE(backend.backend->captureCompletedDecodeForTest(resource, 8));
             }
         }
     }

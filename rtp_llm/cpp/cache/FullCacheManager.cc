@@ -1,11 +1,37 @@
 #include "rtp_llm/cpp/cache/FullCacheManager.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+
 namespace rtp_llm {
 
+namespace {
+
+int64_t ceilDivPositive(int64_t numerator, int64_t denominator) {
+    if (numerator <= 0 || denominator <= 0) {
+        return 0;
+    }
+    return (numerator - 1) / denominator + 1;
+}
+
+int clampToInt(int64_t value) {
+    return static_cast<int>(
+        std::clamp<int64_t>(value, 0, static_cast<int64_t>(std::numeric_limits<int>::max())));
+}
+
+int64_t totalSlotsForTokens(int64_t total_tokens, int64_t block_size) {
+    return ceilDivPositive(std::max<int64_t>(total_tokens, 0), std::max<int64_t>(block_size, 1));
+}
+
+}  // namespace
+
 int FullCacheManager::needBlocksNum(int seq_len, int current_blocks, int reserve_step) const {
-    const int block_size = seqSizePerBlock();
-    return std::max((seq_len + reserve_step + block_size - 1) / block_size - current_blocks, 0);
+    const int64_t block_size   = static_cast<int64_t>(config().seqSizePerBlock());
+    const int64_t total_tokens = std::max<int64_t>(seq_len, 0) + std::max<int64_t>(reserve_step, 0);
+    const int64_t total_slots  = totalSlotsForTokens(total_tokens, block_size);
+    return clampToInt(total_slots - static_cast<int64_t>(std::max(current_blocks, 0)));
 }
 
 int FullCacheManager::estimatePeakNeedBlocks(int                     seq_len,
@@ -14,9 +40,12 @@ int FullCacheManager::estimatePeakNeedBlocks(int                     seq_len,
                                              int                     reserve_step,
                                              bool                    enable_reuse_cache) const {
     (void)enable_reuse_cache;
-    const int current_blocks = static_cast<int>(current_block_indices.size());
-    return std::max(
-        (seq_len + remaining_tokens + reserve_step + seqSizePerBlock() - 1) / seqSizePerBlock() - current_blocks, 0);
+    const int64_t block_size   = static_cast<int64_t>(config().seqSizePerBlock());
+    const int64_t total_tokens = std::max<int64_t>(seq_len, 0) + std::max<int64_t>(remaining_tokens, 0)
+                                 + std::max<int64_t>(reserve_step, 0);
+    const int64_t total_slots    = totalSlotsForTokens(total_tokens, block_size);
+    const int64_t current_blocks = static_cast<int64_t>(current_block_indices.size());
+    return clampToInt(total_slots - current_blocks);
 }
 
 int FullCacheManager::estimateInitialBatchPeakNeedBlocks(int  seq_len,
@@ -26,10 +55,18 @@ int FullCacheManager::estimateInitialBatchPeakNeedBlocks(int  seq_len,
                                                          bool enable_reuse_cache,
                                                          int  target_batch_size) const {
     (void)enable_reuse_cache;
-    const int batch_size    = std::max(target_batch_size, 1);
-    const int common_blocks = (common_seq_len + seqSizePerBlock() - 1) / seqSizePerBlock();
-    const int peak_blocks   = (seq_len + remaining_tokens + reserve_step + seqSizePerBlock() - 1) / seqSizePerBlock();
-    return common_blocks + batch_size * std::max(peak_blocks - common_blocks, 0);
+    const int64_t block_size    = static_cast<int64_t>(config().seqSizePerBlock());
+    const int64_t batch_size    = static_cast<int64_t>(std::max(target_batch_size, 1));
+    const int64_t common_blocks = totalSlotsForTokens(std::max<int64_t>(common_seq_len, 0), block_size);
+    const int64_t peak_tokens   = std::max<int64_t>(seq_len, 0) + std::max<int64_t>(remaining_tokens, 0)
+                                + std::max<int64_t>(reserve_step, 0);
+    const int64_t peak_blocks  = totalSlotsForTokens(peak_tokens, block_size);
+    const int64_t delta_blocks = std::max<int64_t>(peak_blocks - common_blocks, 0);
+    const int64_t int_max      = static_cast<int64_t>(std::numeric_limits<int>::max());
+    if (delta_blocks > 0 && batch_size > (int_max - common_blocks) / delta_blocks) {
+        return std::numeric_limits<int>::max();
+    }
+    return clampToInt(common_blocks + batch_size * delta_blocks);
 }
 
 NeedBlocksInfo FullCacheManager::getNeedBlocks(int                      common_seq_len,
@@ -64,7 +101,18 @@ bool FullCacheManager::malloc(BlockIds&            block_ids,
         backfilled_positions->clear();
     }
     (void)enable_reuse_cache;
-    const int total_slots = needBlocksNum(seq_len, /*current_blocks=*/0, reserve_step);
+    const int64_t block_size     = static_cast<int64_t>(config().seqSizePerBlock());
+    const int64_t total_tokens   = std::max<int64_t>(seq_len, 0) + std::max<int64_t>(reserve_step, 0);
+    const int64_t total_slots_64 = totalSlotsForTokens(total_tokens, block_size);
+    const int64_t existing_num   = static_cast<int64_t>(block_ids.blocksNum());
+    if (existing_num > static_cast<int64_t>(std::numeric_limits<int>::max())
+        || total_slots_64 > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        RTP_LLM_LOG_WARNING("Requested full KV slots exceed INT_MAX: total_slots=%lld existing_blocks=%lld",
+                            static_cast<long long>(total_slots_64),
+                            static_cast<long long>(existing_num));
+        return false;
+    }
+    const int total_slots = static_cast<int>(total_slots_64);
 
     std::vector<size_t> positions_to_backfill;
     const auto&         existing_blocks = block_ids.blocks();
@@ -75,7 +123,7 @@ bool FullCacheManager::malloc(BlockIds&            block_ids,
         }
     }
 
-    const int new_slots       = std::max(total_slots - static_cast<int>(block_ids.blocksNum()), 0);
+    const int new_slots       = std::max(total_slots - static_cast<int>(existing_num), 0);
     const int need_blocks_num = static_cast<int>(positions_to_backfill.size()) + new_slots;
     if (need_blocks_num == 0) {
         return true;

@@ -374,6 +374,7 @@ cc_library(
         ":cache_core",
         ":cp_slot_mapper",
         ":prefill_cache_hit_metrics_reporter",
+        ":single_type_cache_manager",
         "//rtp_llm/cpp/cache/block_tree_cache:storage_completion_admission",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/model_rpc:broadcast_manager",

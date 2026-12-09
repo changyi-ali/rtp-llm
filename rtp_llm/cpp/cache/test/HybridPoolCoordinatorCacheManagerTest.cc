@@ -1674,7 +1674,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, SharedReuseTailConfigControlsOnlyR
                 info.reuse_cache                  = request_reuse;
                 info.enable_remove_skipped_blocks = false;
                 const int linear_count            = group_reuse && request_reuse ? std::min(tail, 6) : 1;
-                const int swa_count               = group_reuse && request_reuse ? std::min(tail, 6) : 2;
+                const int swa_count               = group_reuse && request_reuse ? std::max(2, std::min(tail, 6)) : 2;
                 EXPECT_EQ(allocator->estimateBatchPeakNeedBlocks(resource, 24, 24, 0, 0, request_reuse, 1),
                           linear_count + swa_count);
                 ASSERT_TRUE(allocator->malloc(info).success);
@@ -1685,7 +1685,9 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, SharedReuseTailConfigControlsOnlyR
                     tokens->setSeqLength(seq_len);
                     ASSERT_TRUE(allocator->malloc(info).success);
                     EXPECT_EQ(validBlockCount(resource->blocks(0, "linear")), 2u);
-                    EXPECT_EQ(validBlockCount(resource->blocks(0, "swa")), 2u);
+                    // With block_size=4 and sliding_window_size=8, synchronous SWA retention keeps
+                    // 1 + ceil(8 / 4) = 3 blocks across all decode steps.
+                    EXPECT_EQ(validBlockCount(resource->blocks(0, "swa")), 3u);
                 }
                 allocator->free({resource, tokens});
                 EXPECT_EQ(allocator->freeBlocksNum(), 22u);

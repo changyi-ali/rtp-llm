@@ -141,12 +141,19 @@ protected:
     }
 
     template<typename Validator, typename Mutator>
-    void mutateAllocatedBlocks(const BlockIdList& blocks, Validator&& validate, Mutator&& mutate) {
+    void mutateAllocatedBlocks(const BlockIdList& blocks,
+                               Validator&&        validate,
+                               Mutator&&          mutate,
+                               bool*              committed = nullptr) {
         std::function<void()> notify;
+        bool                  capacity_grew = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             checkInitializedNoLock();
             if (blocks.empty()) {
+                if (committed) {
+                    *committed = true;
+                }
                 return;
             }
             checkUniqueBlocksNoLock(blocks);
@@ -154,16 +161,24 @@ protected:
                 checkAllocatedNoLock(block);
                 validate(block);
             }
+            if (committed) {
+                reserveReleasedBlocksNoLock(blocks.size());
+                notify = capacity_change_callback_;
+            }
             const auto free_before      = availableFreeBlocksNoLock();
             const auto available_before = available_blocks_num_;
             for (const auto block : blocks) {
                 mutate(block);
             }
-            if (availableFreeBlocksNoLock() > free_before || available_blocks_num_ > available_before) {
+            if (committed) {
+                *committed = true;
+            }
+            capacity_grew = availableFreeBlocksNoLock() > free_before || available_blocks_num_ > available_before;
+            if (!committed && capacity_grew) {
                 notify = capacity_change_callback_;
             }
         }
-        if (notify) {
+        if (capacity_grew && notify) {
             notify();
         }
     }
@@ -173,7 +188,13 @@ protected:
     size_t                     availableFreeBlocksNoLock() const;
     TreeReferenceStats         treeReferenceStatsNoLock() const;
     void                       reserveReleasedBlocksNoLock(size_t additional) {
-        released_blocks_.reserve(released_blocks_.size() + additional);
+        const size_t needed = released_blocks_.size() + additional;
+        if (needed > released_blocks_.capacity()) {
+            const size_t cap     = totalBlocksNumNoLock();
+            const size_t cur_cap = released_blocks_.capacity();
+            const size_t grown   = cur_cap == 0 ? std::min<size_t>(cap, 16) : (cur_cap > cap / 2 ? cap : cur_cap * 2);
+            released_blocks_.reserve(std::max(needed, std::min(cap, grown)));
+        }
     }
     void reserveAllReleasedBlocksNoLock() {
         released_blocks_.reserve(totalBlocksNumNoLock());

@@ -63,76 +63,6 @@ int MtpExecutor::selectMtpPreviousSeqLenUpperBound(bool pending, int previous_ne
     return pending && previous_next_bound > 0 ? previous_next_bound : host_seq_len;
 }
 
-void MtpExecutor::retainDecodePublicationPages(const StreamGroups& streams, const GptModelInputs& target,
-    const GptModelInputs& draft, const speculative::SpeculativeSamplerOutput& sampled) {
-    if (!remoteCacheDecodePublicationEnabled() || role_type_ != RoleType::DECODE || !isTpRank0() || !cache_manager_) return;
-    // Idle DP ranks have no sampled CPU metadata or recorded transfer event.
-    if (target.is_fake_stream || draft.is_fake_stream || !sampled.accept_len_cpu.defined()) return;
-    const size_t unit = cache_manager_->decodePublicationUnit();
-    if (!unit) return;
-    bool crossing = false;
-    for (const auto& stream : streams.allStreams()) {
-        if (stream->mayCrossDecodePublicationBoundary(unit, propose_step_ + 1)) {
-            crossing = true;
-            break;
-        }
-    }
-    if (!crossing) return; // No payload copy or metadata join on ordinary rounds.
-    RTP_LLM_PROFILE_SCOPE("executor.mtp.retain_decode_endpoint");
-    if (!sampled.transfer_done_event || !target.prefix_lengths.defined() || !target.input_lengths.defined()
-        || !draft.prefix_lengths.defined() || !draft.input_lengths.defined() || !target.kv_cache_block_id.defined()) return;
-    try {
-    // Join only a possible complete-page boundary. This is GPU metadata, not a
-    // CPU KV snapshot; inference stays on the original async/Graph algorithm.
-    sampled.transfer_done_event->synchronize();
-    auto accepted = sampled.accept_len_cpu.to(torch::kCPU).to(torch::kInt32).contiguous();
-    auto prefixes = target.prefix_lengths.to(torch::kCPU).to(torch::kInt32).contiguous();
-    auto target_lengths = target.input_lengths.to(torch::kCPU).to(torch::kInt32).contiguous();
-    auto draft_prefixes = draft.prefix_lengths.to(torch::kCPU).to(torch::kInt32).contiguous();
-    auto draft_lengths = draft.input_lengths.to(torch::kCPU).to(torch::kInt32).contiguous();
-    auto ids = target.kv_cache_block_id.to(torch::kCPU).to(torch::kInt32).contiguous();
-    if (is_dspark_ && (!draft.last_hidden_states.defined() || draft.last_hidden_states.numel() == 0)) return;
-    size_t row = 0;
-    // Keep exact-page pinning on the engine thread. These candidates remain
-    // pending until specUpdate, whose existing final draft_event host wait
-    // covers target/draft/Graph writers. CPU accept metadata was joined above.
-    for (const auto& stream : streams.allStreams()) {
-        BatchKVCacheResource::DecodeEndpoints candidates;
-        try {
-            if (stream->currentBatchSize() != 1 || stream->nextBatchSize() != 1
-                || row >= static_cast<size_t>(accepted.numel()) || row >= static_cast<size_t>(prefixes.numel())
-                || row >= static_cast<size_t>(target_lengths.numel())
-                || row >= static_cast<size_t>(draft_prefixes.numel()) || row >= static_cast<size_t>(draft_lengths.numel()))
-                throw std::runtime_error("invalid DSV4.1 writer row geometry");
-            const int prefix = prefixes.data_ptr<int32_t>()[row];
-            const int count = accepted.data_ptr<int32_t>()[row];
-            const int target_end = prefix + count;
-            const int draft_end = draft_prefixes.data_ptr<int32_t>()[row] + draft_lengths.data_ptr<int32_t>()[row];
-            if (prefix < 0 || count <= 0 || count > target_lengths.data_ptr<int32_t>()[row]
-                || target_end < prefix || draft_end < 0) throw std::runtime_error("invalid DSV4.1 writer range");
-            const size_t end = std::min(target_end, draft_end) / unit * unit;
-            // Include all complete endpoints in this actual accept packet:
-            // EOS/stop can subsequently trim it to an earlier candidate.
-            auto previous = stream->latestDecodePublicationEndpoint();
-            for (size_t h = (static_cast<size_t>(prefix) / unit + 1) * unit; h <= end; h += unit) {
-                auto endpoint = cache_manager_->retainDecodeEndpoint(
-                    ids, target.kv_cache_group_tags, row, h, previous, /*defer_writer_wait=*/true);
-                if (endpoint) {
-                    previous = endpoint;
-                    candidates.push_back(std::move(endpoint));
-                } else RTP_LLM_LOG_WARNING("DSV4.1 optional endpoint capture failed: H=%zu", h);
-            }
-        } catch (const std::exception& error) {
-            RTP_LLM_LOG_WARNING("DSV4.1 optional endpoint capture failed: %s", error.what());
-        }
-        stream->setDecodePublicationCandidates(std::move(candidates));
-        ++row;
-    }
-    } catch (const std::exception& error) {
-        RTP_LLM_LOG_WARNING("DSV4.1 optional endpoint metadata failed: %s", error.what());
-    }
-}
-
 GptModelOutputs MtpExecutor::forwardModel(ModelBase* model, const GptModelInputs& inputs, ModelInputsModelRole role) {
     RTP_LLM_CHECK_WITH_INFO(model != nullptr, "model is null before forward");
     if (model_inputs_logger_) {
@@ -1067,9 +997,13 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                 "dspark with an enabled prefill-CP split requires the PREFILL role");
     }
 
-    enable_detail_log_  = params.profiling_debug_logging_config.enable_detail_log;
-    tp_rank_            = params.parallelism_config.tp_rank;
-    parallelism_config_ = params.parallelism_config;
+    enable_detail_log_                  = params.profiling_debug_logging_config.enable_detail_log;
+    tp_rank_                            = params.parallelism_config.tp_rank;
+    parallelism_config_                 = params.parallelism_config;
+    model_config_                       = params.model_config_;
+    runtime_config_                     = params.runtime_config;
+    fake_resource_context_.cache_manager = cache_manager_;
+    fake_resource_context_.role_type    = role_type_;
     if (is_dspark_ && parallelism_config_.tp_size > 1) {
         dspark_cache_store_status_ =
             torch::empty({1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
@@ -1414,9 +1348,75 @@ void MtpExecutor::collectPrefillMetrics(const StreamGroups&  stream_groups,
  * @param streams
  * @return absl::Status
  */
-absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& streams,
+absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& scheduled_streams,
                                       MtpMetricsCollector&                metrics_collector,
                                       int64_t                             schedule_time_us) {
+    const auto active_fake       = [](const auto& stream) { return stream->isActiveFakeDecodeStream(); };
+    const bool initial_fake_only = !scheduled_streams.empty()
+                                   && std::all_of(scheduled_streams.begin(), scheduled_streams.end(), active_fake);
+    const bool protect_execution = !initial_fake_only;
+    struct SubmissionFrame {
+        std::vector<GenerateStreamPtr>   streams;
+        bool                             handed_off{false};
+        bool                             fake_only{false};
+        bool                             local_work_submitted{false};
+        std::shared_ptr<SubmissionFrame> unknown;
+    };
+    auto frame = std::make_shared<SubmissionFrame>();
+    frame->fake_only = initial_fake_only;
+    frame->streams.reserve(scheduled_streams.size());
+    auto close_frame = std::shared_ptr<void>(nullptr, [frame](void*) {
+        if (!frame->handed_off && (!frame->streams.empty() || frame->local_work_submitted)) {
+            bool drained = true;
+            try { cudaSyncAndCheck(); }
+            catch (...) { drained = false; }
+            if (!drained) {
+                if (frame->streams.empty()) {
+                    try {
+                        RTP_LLM_LOG_ERROR("Prefill GPU writer drain failed on rank without stream ownership");
+                    } catch (...) {}
+                }
+                for (const auto& stream : frame->streams) {
+                    try { stream->retainUnknownGpuUse(stream); }
+                    catch (...) {
+                        frame->unknown = frame;
+                        continue;
+                    }
+                    if (frame->fake_only) continue;
+                    try { stream->endExecutionStep(); }
+                    catch (...) {}
+                }
+                return;
+            }
+        }
+        if (frame->fake_only) return;
+        for (const auto& stream : frame->streams) {
+            try { stream->endExecutionStep(); }
+            catch (...) {
+                try { RTP_LLM_LOG_ERROR("Prefill execution step cleanup failed after writer drain"); }
+                catch (...) {}
+            }
+        }
+    });
+    std::list<GenerateStreamPtr> active_streams;
+    const auto&                  streams = protect_execution ? active_streams : scheduled_streams;
+    if (frame->fake_only) {
+        frame->streams.assign(scheduled_streams.begin(), scheduled_streams.end());
+    } else {
+        for (const auto& stream : scheduled_streams) {
+            if (stream->beginExecutionStep(/*decode_publication_unit=*/0)) {
+                frame->streams.push_back(stream);
+                active_streams.push_back(stream);
+            }
+        }
+        if (active_streams.empty() && !scheduled_streams.empty() && parallelism_config_.dp_size > 1 && isTpRank0()) {
+            RTP_LLM_LOG_WARNING("MtpExecutor::prefillStep substituted fake stream after scheduled streams lost execution eligibility");
+            active_streams.push_back(
+                createMinFakePrefillStream(1, model_config_, runtime_config_, fake_resource_context_));
+            frame->fake_only = true;
+            frame->streams.assign(active_streams.begin(), active_streams.end());
+        }
+    }
     size_t total_prefix_length  = 0;
     size_t total_execute_length = 0;
     size_t total_length         = 0;
@@ -1469,6 +1469,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         tpSyncModelInputs(model_input, parallelism_config_);
         target_only = model_input.skip_lm_head;
         if (model_input.skip_run) {
+            if (frame) frame->handed_off = true;
             return absl::OkStatus();
         }
         executor_collector.tp_sync_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
@@ -1545,6 +1546,9 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
                 }
             }
         }
+        if (frame) {
+            frame->local_work_submitted = true;
+        }
         model_output = std::move(model_->forward(model_input));
         maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, cp_enabled ? -1 : model_input.combo_tokens.numel());
         executor_collector.model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
@@ -1560,6 +1564,9 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         }
         cudaSyncAndCheck();
         releaseAllModelBuffers();
+        if (frame) {
+            frame->handed_off = true;
+        }
         if (auto deferred_capture_error = model_->takeDeferredHiddenStateCaptureError();
             deferred_capture_error.has_value()) {
             for (const auto& stream : streams) {
@@ -1675,6 +1682,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     if (!dspark_cache_store_ok || alignment_only) {
         cudaSyncAndCheck();
         releaseAllModelBuffers();
+        if (frame) frame->handed_off = true;
         return absl::OkStatus();
     }
 
@@ -1688,6 +1696,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         }
         cudaSyncAndCheck();
         releaseAllModelBuffers();
+        if (frame) frame->handed_off = true;
         for (const auto& stream : streams) {
             if (!stream->hasError()) {
                 stream->reportError(ErrorCode::EXECUTION_EXCEPTION, *deferred_capture_error);
@@ -1702,6 +1711,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         }
         cudaSyncAndCheck();
         releaseAllModelBuffers();
+        if (frame) frame->handed_off = true;
         if (isTpRank0()) {
             return batch_stream_processor_->dispatchPrefillOnly(stream_groups);
         }
@@ -1711,6 +1721,11 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     if (!isTpRank0() || streams.size() == 0 || model_input.is_fake_stream) {
         fenceModelBufferRelease();
         releaseAllModelBuffers();
+        if (frame && (!isTpRank0() || streams.empty()
+                      || (model_input.is_fake_stream
+                          && std::all_of(frame->streams.begin(), frame->streams.end(), active_fake)))) {
+            frame->handed_off = true;
+        }
         return absl::OkStatus();
     }
 
@@ -1752,6 +1767,20 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         RTP_LLM_LOG_DEBUG("dispatch done");
 
         releaseAllModelBuffers();
+        if (result.ok()) {
+            if (is_dspark_) {
+#if USING_CUDA || USING_ROCM
+                auto done_event = cuda_graph::makeGraphEvent();
+                done_event.record(cuda_graph::graphGetCurrentStream());
+                done_event.synchronize();
+#else
+                cudaSyncAndCheck();
+#endif
+            }
+            if (frame) {
+                frame->handed_off = true;
+            }
+        }
 
         return result;
     }
@@ -1821,74 +1850,107 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                                      MtpMetricsCollector&                metrics_collector) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.decode_step(decode_stream_size=%zu)", scheduled_streams.size());
 
-    const bool protect_decode = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE;
-    const auto active_fake    = [](const auto& stream) { return stream->isActiveFakeDecodeStream(); };
-    const bool fake_only      = protect_decode && !scheduled_streams.empty()
-                           && std::all_of(scheduled_streams.begin(), scheduled_streams.end(), active_fake);
-    const bool publish_decode = protect_decode && !fake_only;
-    const bool use_release_publication =
-        publish_decode && isTpRank0() && is_dspark_ && (v41_async_cache_reservation_ || is_linear_attention_model_);
-    const size_t dspark_publication_unit =
-        use_release_publication ? cache_manager_->decodePublicationUnit(/*allow_linear=*/true) : 0;
+    const auto active_fake       = [](const auto& stream) { return stream->isActiveFakeDecodeStream(); };
+    const bool initial_fake_only = !scheduled_streams.empty()
+                                   && std::all_of(scheduled_streams.begin(), scheduled_streams.end(), active_fake);
+    const bool protect_execution = !initial_fake_only;
+    const bool publish_decode =
+        protect_execution && remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE && isTpRank0();
+    const size_t decode_publication_unit =
+        (publish_decode && cache_manager_) ? cache_manager_->decodePublicationUnit(/*allow_linear=*/true) : 0;
     struct SubmissionFrame {
         std::vector<GenerateStreamPtr> streams;
         bool handed_off{false};
+        bool fake_only{false};
+        bool local_work_submitted{false};
         std::shared_ptr<SubmissionFrame> unknown;
     };
-    auto frame = protect_decode ? std::make_shared<SubmissionFrame>() : nullptr;
-    if (frame) frame->streams.reserve(scheduled_streams.size());
-    auto close_frame = frame ? std::shared_ptr<void>(nullptr, [this, frame, fake_only](void*) {
-        if (!frame->handed_off && !frame->streams.empty()) {
+    auto frame = std::make_shared<SubmissionFrame>();
+    frame->fake_only = initial_fake_only;
+    frame->streams.reserve(scheduled_streams.size());
+    auto close_frame = std::shared_ptr<void>(nullptr, [this, frame](void*) {
+        if (!frame->handed_off && (!frame->streams.empty() || frame->local_work_submitted)) {
             // A device drain cannot stop a host preparer from submitting more
             // work afterwards. Join original host tasks before the GPU drain;
             // an exception from one join must not skip the other obligations.
             bool drained = true;
-            try { spec_logits_verify_async_runner_.sync(cuda_graph::graphGetCurrentStream()); }
-            catch (...) { drained = false; }
-            try { target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream()); }
-            catch (...) { drained = false; }
-            try { draft_prefill_prepare_runner_.sync(cuda_graph::graphGetCurrentStream()); }
-            catch (...) { drained = false; }
+            auto join_runner = [&](AsyncRunner& runner, const char* name) {
+                try {
+                    if (auto err = runner.waitForHostCompletion()) {
+                        try {
+                            std::rethrow_exception(err);
+                        } catch (const std::exception& e) {
+                            RTP_LLM_LOG_WARNING("MtpExecutor decode cleanup observed async %s task error after host completion: %s",
+                                                name,
+                                                e.what());
+                        } catch (...) {
+                            RTP_LLM_LOG_WARNING("MtpExecutor decode cleanup observed unknown async %s task error after host completion",
+                                                name);
+                        }
+                    }
+                } catch (...) {
+                    drained = false;
+                }
+            };
+            join_runner(spec_logits_verify_async_runner_, "spec_logits_verify");
+            join_runner(target_verify_prepare_runner_, "target_verify_prepare");
+            join_runner(draft_prefill_prepare_runner_, "draft_prefill_prepare");
             try { cudaSyncAndCheck(); }
             catch (...) { drained = false; }
             if (!drained) {
+                if (frame->streams.empty()) {
+                    try {
+                        RTP_LLM_LOG_ERROR("Decode GPU writer/runner drain failed on rank without stream ownership");
+                    } catch (...) {}
+                }
                 for (const auto& stream : frame->streams) {
-                    try { stream->retainUnknownDecodePublication(stream); }
+                    try { stream->retainUnknownGpuUse(stream); }
                     catch (...) {
                         frame->unknown = frame; // Protection installation failed; keep this admission alive.
                         continue;
                     }
-                    if (fake_only) continue; // No submission was acquired.
+                    if (frame->fake_only) continue; // No execution-step claim was acquired.
                     // The failed GPU drain does not prevent retiring host
                     // admissions once native pages and unpooled tensors are held.
-                    try { stream->endDecodePublicationSubmission(); }
+                    try { stream->endExecutionStep(); }
                     catch (...) {} // A release failure is not a new writer obligation.
                 }
                 return;
             }
         }
-        if (fake_only) return;
+        if (frame->fake_only) return;
         for (const auto& stream : frame->streams) {
-            try { stream->endDecodePublicationSubmission(); }
+            try { stream->endExecutionStep(); }
             catch (...) {
                 // Writer work is drained or owned by bookkeeping already.
                 // A release failure is not a new UNKNOWN writer obligation.
-                try { RTP_LLM_LOG_ERROR("Decode submission cleanup failed after writer handoff/drain"); }
+                try { RTP_LLM_LOG_ERROR("Execution step cleanup failed after writer handoff/drain"); }
                 catch (...) {}
             }
         }
-    }) : std::shared_ptr<void>{};
-    std::list<GenerateStreamPtr> publication_streams;
-    const auto&                  streams = publish_decode ? publication_streams : scheduled_streams;
-    if (fake_only) {
-        // Keep the owners for error recovery without acquiring publication claims on placeholder KV.
+    });
+    std::list<GenerateStreamPtr> active_streams;
+    const auto&                  streams = protect_execution ? active_streams : scheduled_streams;
+    if (frame->fake_only) {
+        // Keep the owners for error recovery without acquiring claims on placeholder KV.
         frame->streams.assign(scheduled_streams.begin(), scheduled_streams.end());
-    } else if (publish_decode) {
+    } else {
         for (const auto& stream : scheduled_streams) {
-            if (stream->beginDecodePublicationSubmission(dspark_publication_unit)) {
-                frame->streams.push_back(stream);  // Capacity prepared before acquiring the submission gate.
-                publication_streams.push_back(stream);
+            if (stream->beginExecutionStep(decode_publication_unit)) {
+                frame->streams.push_back(stream);  // Capacity prepared before acquiring the execution-step gate.
+                active_streams.push_back(stream);
             }
+        }
+        if (active_streams.empty() && !scheduled_streams.empty() && parallelism_config_.dp_size > 1 && isTpRank0()) {
+            RTP_LLM_LOG_WARNING("MtpExecutor::decodeStep substituted fake stream after scheduled streams lost execution eligibility");
+            active_streams.push_back(createMinFakeDecodeStream(static_cast<int>(propose_step_),
+                                                               model_config_,
+                                                               runtime_config_,
+                                                               fake_resource_context_,
+                                                               static_cast<int>(draft_vocab_size_),
+                                                               is_dspark_));
+            frame->fake_only = true;
+            frame->streams.assign(active_streams.begin(), active_streams.end());
         }
     }
     RtpLLMExecutorMetricsCollector& executor_collector = metrics_collector.executor_collector;
@@ -1896,7 +1958,6 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
     GptModelInputs  model_input;
     GptModelOutputs model_output;
     GptModelOutputs draft_prefill_model_output;
-    std::optional<GptModelInputs> publication_target;
 
     SamplerOutput                         draft_sampler_output;
     speculative::SpeculativeSamplerOutput speculative_sampler_output;
@@ -1947,6 +2008,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         model_input.skip_run = shouldSkipEmptyDecode(streams.empty(), enable_ffn_disaggregate_);
         if (model_input.skip_run) {
             tpSyncModelInputs(model_input, parallelism_config_);
+            if (frame) frame->handed_off = true;
             return absl::OkStatus();
         }
         executor_collector.tp_sync_input_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
@@ -1958,10 +2020,18 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(alignment_only_tp_sync)");
         tpSyncModelInputs(model_input, parallelism_config_);
         if (model_input.skip_run) {
+            if (frame) frame->handed_off = true;
             return absl::OkStatus();
         }
         releaseAllModelBuffers();
-        return runDecodeAlignmentOnly(model_input);
+        if (frame) {
+            frame->local_work_submitted = true;
+        }
+        auto align_status = runDecodeAlignmentOnly(model_input);
+        if (align_status.ok() && frame) {
+            frame->handed_off = true;
+        }
+        return align_status;
     }
 
     // TODO(yinzhi): consider beam search & lora
@@ -1989,6 +2059,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
             }
             tpSyncModelInputs(proposal_input, parallelism_config_);
             if (proposal_input.skip_run) {
+                if (frame) frame->handed_off = true;
                 return absl::OkStatus();
             }
             ensureModelInputsOnCuda(proposal_input, "decode.dspark_proposal_after_tp_sync");
@@ -1999,6 +2070,9 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         // preparation with the proposal graph. The prepare path expands the
         // synchronized proposal position bases to target-verify width locally.
         releaseAllModelBuffers();
+        if (frame) {
+            frame->local_work_submitted = true;
+        }
         // Packed lengths are produced by this round's proposal. Preparing
         // fixed-width metadata before they exist would bind the wrong request
         // boundaries into both eager attention and graph replay.
@@ -2088,6 +2162,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
             }
             tpSyncModelInputs(model_input, parallelism_config_);
             if (model_input.skip_run) {
+                if (frame) frame->handed_off = true;
                 return absl::OkStatus();
             }
             ensureModelInputsOnCuda(model_input, "decode.after_tp_sync");
@@ -2095,6 +2170,9 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         batch_size = model_input.input_lengths.size(0);
 
         releaseAllModelBuffers();
+        if (frame) {
+            frame->local_work_submitted = true;
+        }
         launchTargetVerifyPrepareAsync(model_input, batch_size);
         if (propose_step_ > 1) {
             RTP_LLM_LOG_DEBUG("[MTP decode] draftModelDecode start");
@@ -2184,10 +2262,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                 model_input.combo_tokens.numel(),
                 model_input.is_packed_target_verify,
                 model_input.is_fake_stream);
-            if (publish_decode && !dspark_publication_unit) publication_target.emplace(model_input);
             model_output = runTargetVerifyForward(model_input, stream_groups);
         } else {
-            if (publish_decode && !dspark_publication_unit) publication_target.emplace(model_input);
             model_output = runTargetVerifyForward(model_input, stream_groups);
         }
         maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, model_input.combo_tokens.numel());
@@ -2388,9 +2464,6 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         // round's proposal is produced at the next round head, from this
         // freshly committed ring.
         draft_prefill_model_output = runDraftPrefillForward(model_input);
-        if (publication_target) {
-            retainDecodePublicationPages(stream_groups, *publication_target, model_input, speculative_sampler_output);
-        }
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
@@ -2407,11 +2480,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         fenceModelBufferRelease();
 
         releaseAllModelBuffers();
-        if (frame && model_input.is_fake_stream
-            && std::all_of(frame->streams.begin(), frame->streams.end(), active_fake)) {
-            // Normal fake work publishes no payload and retains the original
-            // buffer-lifetime fence above. Complete its frame only after both
-            // cleanup calls succeed; failures and real streams keep the drain.
+        if (frame && (!isTpRank0() || streams.empty()
+                      || (model_input.is_fake_stream
+                          && std::all_of(frame->streams.begin(), frame->streams.end(), active_fake)))) {
+            // Normal fake work and non-root TP ranks retain the original
+            // buffer-lifetime fence above; complete the frame cleanly.
             frame->handed_off = true;
         }
         return absl::OkStatus();
@@ -2433,7 +2506,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
 
     // Record after draft_model_sample so worker all_probs/token_ids reads wait
     // on the earliest valid point, not metrics or dispatch slicing.
-    if (useStreamAsync() || publish_decode) {
+    if (useStreamAsync() || protect_execution) {
         draft_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
         // Include asynchronous sampling results in the worker's final KV-use fence.
         if (speculative_sampler_output.graph_buffers) {
@@ -2461,6 +2534,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
     }
 
     torch::Tensor next_history;
+    const bool    has_draft_event = (draft_event != nullptr);
     auto          dispatch_result =
         dispatchDecodeOutput(stream_groups,
                              streams,
@@ -2476,7 +2550,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                              std::move(draft_event),
                              engram_anchor_windows,
                              next_history);
-    if (frame) frame->handed_off = dispatch_result.ok();
+    const bool waited_final_writer = !protect_execution || has_draft_event;
+    if (frame) frame->handed_off = dispatch_result.ok() && waited_final_writer;
     if (dispatch_result.ok() && dspark_budget_finish
         && std::none_of(speculative_sampler_output.processor_errors.begin(),
                         speculative_sampler_output.processor_errors.end(),
@@ -3363,7 +3438,7 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
     } else {
         MergedOutput draft_prefill_output{std::move(draft_prefill_model_output),
                                           std::move(draft_prefill_sampler_output)};
-        if (remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE) {
+        if (draft_event != nullptr) {
             auto publication_output = speculative_sampler_output;
             publication_output.transfer_done_event = bookkeepingReadyEvent(
                 false, speculative_sampler_output.transfer_done_event, draft_event, true);
@@ -3516,6 +3591,24 @@ absl::Status MtpExecutor::process(const std::list<GenerateStreamPtr>& streams, i
     }
     GenerateStream::flushMtpCacheSnapshotUploads(streams, upload_stream);
     prepareStreams(streams, prefill_streams, decode_streams);
+    if (isTpRank0() && parallelism_config_.dp_size > 1 && !streams.empty()) {
+        if ((role_type_ == RoleType::DECODE || role_type_ == RoleType::PDFUSION) && decode_streams.empty()) {
+            RTP_LLM_LOG_WARNING(
+                "MtpExecutor::process substituted fake decode stream after scheduled streams were filtered out");
+            decode_streams.push_back(createMinFakeDecodeStream(static_cast<int>(propose_step_),
+                                                               model_config_,
+                                                               runtime_config_,
+                                                               fake_resource_context_,
+                                                               static_cast<int>(draft_vocab_size_),
+                                                               is_dspark_));
+        }
+        if ((role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION) && prefill_streams.empty()) {
+            RTP_LLM_LOG_WARNING(
+                "MtpExecutor::process substituted fake prefill stream after scheduled streams were filtered out");
+            prefill_streams.push_back(
+                createMinFakePrefillStream(1, model_config_, runtime_config_, fake_resource_context_));
+        }
+    }
 
     // step forward
     int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
@@ -4158,7 +4251,10 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             selectMtpPreviousSeqLenUpperBound(pending, previous_state.next_seq_len_upper_bound, host_seq_len);
         RTP_LLM_CHECK_WITH_INFO(state.previous_seq_len_upper_bound > 0,
                                 "pending MTP bookkeeping requires a published sequence-length upper bound");
-        state.next_seq_len_upper_bound      = state.previous_seq_len_upper_bound + static_cast<int>(propose_step_ + 1);
+        const int64_t next_bound =
+            static_cast<int64_t>(state.previous_seq_len_upper_bound) + static_cast<int64_t>(propose_step_ + 1);
+        state.next_seq_len_upper_bound =
+            static_cast<int>(std::clamp<int64_t>(next_bound, 0, std::numeric_limits<int>::max()));
         state.allow_async_cache_reservation = v41_async_cache_reservation_ && useDeviceInput();
         state.batch_cache_snapshot_upload   = state.allow_async_cache_reservation;
         state.max_mtp_advance               = static_cast<int>(propose_step_ + 1);
@@ -4171,19 +4267,20 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     // --- Launch async worker (unchanged) ---
     auto* processor                      = batch_stream_processor_.get();
     auto  spec_decode_copy               = spec_decode_output;
-    const bool protect_decode = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE;
+    const bool protect_gpu = (draft_event != nullptr);
     const bool v41_device_input = v41_async_cache_reservation_ && useDeviceInput();
     spec_decode_copy.transfer_done_event = bookkeepingReadyEvent(
-        v41_device_input, spec_decode_output.transfer_done_event, draft_event, protect_decode);
+        v41_device_input, spec_decode_output.transfer_done_event, draft_event, protect_gpu);
     auto target_logprobs_copy = std::move(target_logprobs);
     auto draft_prefill_copy   = std::move(draft_prefill_output);
     auto stream_groups_copy   = stream_groups;
 
     auto streams_for_inc = stream_groups_copy.allStreams();
-    // V4.1 device-input dispatch already host-waits the final writer for
-    // both toggle states. DSpark's optional output ops use owned tensors,
-    // and no worker code accesses native KV pages after that wait.
-    const bool reuse_writer_wait = protect_decode && is_dspark_ && v41_device_input;
+    // Both async DSpARK device-input and ordinary protected MTP rounds wait on
+    // spec_decode_output.transfer_done_event (the single draft_event fence) in
+    // prepareDecodeSpecUpdateInfo before completing dispatchDecode. On failure
+    // or early exit, finish() still drains via final_event.
+    const bool reuse_writer_wait = protect_gpu && !streams_for_inc.empty();
     struct BookkeepingHold {
         std::list<GenerateStreamPtr> streams;
         std::shared_ptr<torch::Event> initial;
@@ -4211,17 +4308,22 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             } catch (...) { safe = false; }
             for (const auto& stream : streams) {
                 if (!safe) {
-                    try { stream->retainUnknownDecodePublication(stream); }
+                    try { stream->retainUnknownGpuUse(stream); }
                     catch (...) {} // The UNKNOWN self-hold is installed before fallible notification.
                 }
-                stream->decPendingAsyncBookkeepingAndMaybeRelease();
+                try { stream->decPendingAsyncBookkeepingAndMaybeRelease(); }
+                catch (...) {
+                    try {
+                        RTP_LLM_LOG_ERROR("MtpExecutor deferred stream release failed in BookkeepingHold::finish");
+                    } catch (...) {}
+                }
             }
         }
     };
     auto retirement = std::make_shared<BookkeepingHold>();
     retirement->streams = std::move(streams_for_inc);
     retirement->initial = draft_event;
-    retirement->protect = protect_decode;
+    retirement->protect = protect_gpu;
     retirement->reuse_writer_wait = reuse_writer_wait;
     if (retirement->protect) {
         retirement->worker_stream = spec_bookkeeping_runner_.stream();
@@ -4254,7 +4356,7 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                     retirement->writer_dependency_ready.store(true); // Dependency queued, not host completion.
                 }
                 catch (...) {
-                    for (const auto& stream : worker_streams) stream->retainUnknownDecodePublication(stream);
+                    for (const auto& stream : worker_streams) stream->retainUnknownGpuUse(stream);
                     throw;
                 }
             } else draft_event->block(cuda_graph::graphGetCurrentStream());

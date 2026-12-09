@@ -198,6 +198,7 @@ protected:
         std::map<std::string, std::string>  specs;
         std::atomic<int>                    starts{0}, saves{0}, finishes{0}, aborts{0};
         std::atomic<size_t>                 requested_keys{0};
+        size_t                              expected_skip_keys{0};
         bool                                block_start = false, fail_save = false, lose_commit = false;
         std::promise<void>                  entered, released;
         std::shared_future<void>            release = released.get_future().share();
@@ -262,13 +263,13 @@ protected:
                         location.write_session_id = "EOS";
                         location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
                         for (size_t key = 0; key < keys.size(); ++key) {
-                            EXPECT_EQ(keys[key], 100 + (key + 1) * shards);
+                            EXPECT_EQ(keys[key], 100 + (key + expected_skip_keys + 1) * shards);
                             kv_cache_manager::Location one;
                             for (int peer = 0; peer < cp; ++peer) {
                                 const auto suffix = std::to_string(key) + ":" + std::to_string(peer);
                                 one.push_back({specs.at("full#cp" + std::to_string(peer)), "pace://F:" + suffix});
-                                if (keys.size() - key
-                                    <= env.cache_config.topology().group("state").reuseBlockCount(keys.size()))
+                                if (keys.size() - key <= env.cache_config.topology().group("state").reuseBlockCount(
+                                                             keys.size() + expected_skip_keys))
                                     one.push_back({specs.at("state#cp" + std::to_string(peer)), "pace://S:" + suffix});
                             }
                             location.locations.push_back(one);
@@ -285,7 +286,10 @@ protected:
                         const int key = std::stoi(payload.substr(2)), peer = std::stoi(payload.substr(4));
                         // The first registered PACE client owns every GPU span.
                         EXPECT_EQ(tag, "full#cp0");
-                        const int expected = payload[0] == 'F' ? key * shards + (shards > 1 ? peer : 0) + 1 : 100 + key;
+                        const int expected = payload[0] == 'F'
+                                                 ? static_cast<int>((key + expected_skip_keys) * shards
+                                                                    + (shards > 1 ? peer : 0) + 1)
+                                                 : static_cast<int>(100 + key + expected_skip_keys);
                         for (const auto& iov : buffers[i].iovs) {
                             EXPECT_EQ(iov.type, kv_cache_manager::MemoryType::GPU);
                             std::vector<unsigned char> bytes(iov.size);
@@ -430,9 +434,9 @@ static void verifyReleasedDsparkStatePublication() {
         // Real capture owns/fences these synthetic writers. This is not a
         // model-kernel, CUDA-call-count, probe-error or performance test.
         ASSERT_EQ(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()), cudaSuccess);
-        resource.dspark_decode_publication_unit = 8;
-        resource.dspark_release_computed_end = 19;
-        resource.decode_endpoint = manager->retainReleasedDSparkPages(resource);
+        resource.decode_publication_unit = 8;
+        resource.decode_release_computed_end = 19;
+        resource.decode_endpoint = manager->retainReleasedDecodePages(resource);
         ASSERT_TRUE(resource.decode_endpoint);
         std::weak_ptr<const DecodeEndpoint> endpoint = resource.decode_endpoint;
         block_tree_cache_test::CallbackBarrier barrier;
@@ -508,15 +512,32 @@ static void verifyReleasedDsparkStatePublication() {
             env.cache_config, settings, runtime, parallel, speculation, nullptr, true, nullptr, client));
         block_tree_cache_detail::ScopeRollback unblock([&] { barrier.release(); });
         ASSERT_TRUE(initSingleRank(*backend.backend, env));
-        BatchKVCacheResource expired;
-        expired.recordDecodePublicationEos(BatchKVCacheResource::DecodePublicationClock::now() - std::chrono::hours(24));
-        EXPECT_FALSE(backend->canStartDecodePublication(expired));
-        ASSERT_TRUE(backend->captureCompletedDecode(resource, 8, false));
-        ASSERT_TRUE(backend->captureCompletedDecode(resource, 16, false));
+        {
+            BatchKVCacheResource expired;
+            expired.resetBatchSize(1);
+            expired.decode_publication_unit = 8;
+            expired.decode_endpoint         = resource.decode_endpoint;
+            expired.recordDecodePublicationEos(BatchKVCacheResource::DecodePublicationClock::now() - std::chrono::hours(24));
+            EXPECT_FALSE(backend->canStartDecodePublication(expired));
+            bool expired_prepare_called = false;
+            EXPECT_FALSE(backend->enqueueCompletedDecode(
+                expired,
+                19,
+                [&]() -> std::shared_ptr<const BatchKVCacheResource> {
+                    expired_prepare_called = true;
+                    return nullptr;
+                }));
+            EXPECT_FALSE(expired_prepare_called);
+            EXPECT_TRUE(backend->captureCompletedDecodeForTest(expired, 19, true));
+            EXPECT_TRUE(waitForBackendOperationsForTest(*backend.backend));
+            EXPECT_EQ(saved.load(), 0u);
+            EXPECT_EQ(finished.load(), 0u);
+        }
+        ASSERT_TRUE(backend->captureCompletedDecodeForTest(resource, 8, false));
+        ASSERT_TRUE(backend->captureCompletedDecodeForTest(resource, 16, false));
         EXPECT_EQ(saved.load(), 0u);
-        ASSERT_TRUE(backend->captureCompletedDecode(resource, 19, true));
+        ASSERT_TRUE(backend->captureCompletedDecodeForTest(resource, 19, true));
         ASSERT_TRUE(barrier.waitUntilEnteredFor(1, std::chrono::seconds(5)));
-        ASSERT_TRUE(backend->captureCompletedDecode(resource, 19, true)); // Once guard covers all endpoints.
         resource.clearBlocks();
         pages.reset();
         EXPECT_FALSE(endpoint.expired()); // Only the actual publication task owns the endpoint now.
@@ -602,10 +623,10 @@ TEST(NativeEndpointPublicationTest, DSparkLinearTerminalStatePublishesThroughPro
             }
         }
         ASSERT_EQ(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()), cudaSuccess);
-        resource.dspark_decode_publication_unit = manager->decodePublicationUnit(/*allow_linear=*/true);
-        ASSERT_EQ(resource.dspark_decode_publication_unit, 8u);
-        resource.dspark_release_computed_end = 19;
-        resource.decode_endpoint = manager->retainReleasedDSparkPages(resource);
+        resource.decode_publication_unit = manager->decodePublicationUnit(/*allow_linear=*/true);
+        ASSERT_EQ(resource.decode_publication_unit, 8u);
+        resource.decode_release_computed_end = 19;
+        resource.decode_endpoint = manager->retainReleasedDecodePages(resource);
         ASSERT_TRUE(resource.decode_endpoint);
         EXPECT_EQ(resource.decode_endpoint->end, 16u);
         EXPECT_EQ(resource.decode_endpoint->blocks.at("linear_state"),
@@ -680,7 +701,7 @@ TEST(NativeEndpointPublicationTest, DSparkLinearTerminalStatePublishesThroughPro
         BackendHandle backend(std::make_unique<MockQuiescentKVCMBackend>(
             env.cache_config, settings, runtime, parallel, speculation, nullptr, true, nullptr, client));
         ASSERT_TRUE(initSingleRank(*backend.backend, env));
-        ASSERT_TRUE(backend->captureCompletedDecode(resource, 19, true));
+        ASSERT_TRUE(backend->captureCompletedDecodeForTest(resource, 19, true));
         resource.clearBlocks();
         pages.reset();
         ASSERT_TRUE(waitForBackendOperationsForTest(*backend.backend));
@@ -752,16 +773,14 @@ TEST_P(EosGpuCompletionTest, DisabledAtInitializationDoesNotPublishPinOrChangeNa
             const auto& blocks = tag == "full" ? s.full : s.state;
             for (const auto block : blocks) refs[tag].push_back(s.env.pools_by_tag.at(tag)->refCount(block));
         }
-        ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), false));
-        ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+        ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), false));
+        ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
         ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
         EXPECT_EQ(s.starts, 0);
         EXPECT_EQ(s.saves, 0);
         EXPECT_EQ(s.finishes, 0);
         EXPECT_EQ(s.aborts, 0);
-        EXPECT_FALSE(s.resource.decodeCompletionSubmitted());
         EXPECT_FALSE(s.resource.decode_endpoint);
-        EXPECT_TRUE(s.resource.decode_provisional_endpoints.empty());
         for (const auto& tag : {std::string("full"), std::string("state")}) {
             const auto& blocks = tag == "full" ? s.full : s.state;
             const auto pool = s.env.pools_by_tag.at(tag);
@@ -789,15 +808,14 @@ TEST_P(EosGpuCompletionTest, RuntimeDisableSkipsEosBeforePinsAndAllowsLaterPubli
     const auto pool = s.env.pools_by_tag.at("full");
     const auto refs = pool->refCount(s.full.front());
     s.backend->setRemoteCacheEnabled(false);
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     EXPECT_EQ(s.starts, 0);
     EXPECT_EQ(s.saves, 0);
     EXPECT_EQ(s.finishes, 0);
-    EXPECT_FALSE(s.resource.decodeCompletionSubmitted());
     EXPECT_EQ(pool->refCount(s.full.front()), refs);
 
     s.backend->setRemoteCacheEnabled(true);
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
     EXPECT_EQ(s.starts, 1);
     EXPECT_GT(s.saves, 0);
@@ -814,16 +832,15 @@ TEST_P(EosGpuCompletionTest, NoProgressSnapshotAndNativePagesSurviveRequestRelea
     for (size_t i = 0; i < s.state.size(); ++i)
         s.fill(1, "state", s.state[i], 0xee);
     for (size_t n = 128; n <= s.end(); n += 128)
-        ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, n, false));
+        ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, n, false));
     EXPECT_EQ(s.starts, 0);
     EXPECT_EQ(s.saves, 0);
     for (size_t i = 0; i < s.state.size(); ++i)
         s.fill(1, "state", s.state[i], 100 + i);
     // Change the final state after all progress callbacks. EOS must read this
     // GPU state, not any early host snapshot. Values remain same per-key here.
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     ASSERT_EQ(s.started.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-    ASSERT_TRUE(s.resource.decodeCompletionSubmitted());
     s.dropRequestRefs();
     s.resource.clearBlocks();
     for (int i = 0; i < s.count * s.shards; ++i)
@@ -846,7 +863,7 @@ TEST_P(EosGpuCompletionTest, PartialTailUsesEarlierImmutableCheckpointNotFinalSt
     Scenario s(std::get<0>(GetParam()), std::get<1>(GetParam()), true, false, std::get<2>(GetParam()));
     // Active, incomplete final slot intentionally differs from complete state.
     s.fill(1, "state", s.state.back(), 0xee);
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end() + 128 * s.shards - 1, true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end() + 128 * s.shards - 1, true));
     ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
     EXPECT_EQ(s.finishes, 1);
     EXPECT_EQ(s.aborts, 0);
@@ -856,7 +873,7 @@ TEST_P(EosGpuCompletionTest, NativeSsdGdrKeepsGpuPagesThroughEosTransfer) {
     ::rtp_llm::test::withDecodePublicationStartup([&] {
     Scenario s(std::get<0>(GetParam()), std::get<1>(GetParam()), true, true, std::get<2>(GetParam()));
     s.block_start = true;
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     ASSERT_EQ(s.started.wait_for(std::chrono::seconds(3)), std::future_status::ready);
     s.dropRequestRefs();
     s.resource.clearBlocks();
@@ -876,7 +893,7 @@ TEST_P(EosGpuCompletionTest, MissingStateBacksOffWithoutRelabeling) {
     auto     state = s.state;
     state[2]       = NULL_BLOCK_IDX;
     s.resource.setBatchBlocks(0, "state", state);
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
     EXPECT_EQ(s.finishes, 1);
     EXPECT_EQ(s.aborts, 0);
@@ -912,13 +929,12 @@ TEST_P(EosGpuCompletionTest, FullPrefixHolesAndTruncationKeepLargestCompleteChec
         case 7: full.clear(); break;
         }
         s.resource.setBatchBlocks(0, "full", full);
-        ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+        ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
         ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
         EXPECT_EQ(s.requested_keys.load(), expected_keys);
         EXPECT_EQ(s.starts.load(), expected_keys ? 1 : 0);
         EXPECT_EQ(s.finishes.load(), expected_keys ? 1 : 0);
         EXPECT_EQ(s.aborts.load(), 0);
-        EXPECT_EQ(s.resource.decodeCompletionSubmitted(), expected_keys != 0);
         if (expected_keys) {
             EXPECT_GT(s.saves.load(), 0);
         } else {
@@ -946,13 +962,12 @@ TEST_P(EosGpuCompletionTest, KnownPrefillBoundarySkipsCheckpointWithoutNewDecode
         }
         // D has computed a tail beyond P. In the second case the newest full
         // boundary lacks its state page, so only P's older checkpoint is valid.
-        ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end() + 17, true));
+        ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end() + 17, true));
         ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
         EXPECT_EQ(s.starts, 0);
         EXPECT_EQ(s.saves, 0);
         EXPECT_EQ(s.finishes, 0);
         EXPECT_EQ(s.aborts, 0);
-        EXPECT_FALSE(s.resource.decodeCompletionSubmitted());
         for (const auto& [tag, pool] : s.env.pools_by_tag) {
             EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u) << tag;
         }
@@ -1004,7 +1019,7 @@ TEST_P(EosGpuCompletionTest, UnknownSdkCompletionUsesNativeFrozenCustodyAcrossSh
     pin("state", first_state, s.count, s.state);
     s.resource.decode_endpoint = std::move(endpoint);
     s.fail_save = true;
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     s.resource.decode_endpoint.reset(); // Only the in-flight write owns the terminal endpoint now.
     ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
     s.dropRequestRefs();
@@ -1053,18 +1068,15 @@ TEST_P(EosGpuCompletionTest, UnknownSdkCompletionUsesNativeFrozenCustodyAcrossSh
         EXPECT_FALSE(s.env.pools_by_tag.at("full")->isAllocated(s.full[i]));
     });
 }
-TEST_P(EosGpuCompletionTest, DuplicateEosAndFullAdmissionDoNotDoublePinOrPublish) {
+TEST_P(EosGpuCompletionTest, FullAdmissionPreventsSecondQueuedPublication) {
     ::rtp_llm::test::withDecodePublicationStartup([&] {
     Scenario s(std::get<0>(GetParam()), std::get<1>(GetParam()), true, false, std::get<2>(GetParam()));
     s.block_start = true;
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     ASSERT_EQ(s.started.wait_for(std::chrono::seconds(3)), std::future_status::ready);
     const auto held = s.env.pools_by_tag.at("full")->refCount(s.full[0]);
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
-    BatchKVCacheResource other        = s.resource;
-    other.decodeCompletionSubmitted() = false;
-    ASSERT_TRUE(s.backend->captureCompletedDecode(other, s.end(), true));
-    EXPECT_FALSE(other.decodeCompletionSubmitted());
+    BatchKVCacheResource other = s.resource;
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(other, s.end(), true));
     EXPECT_EQ(s.env.pools_by_tag.at("full")->refCount(s.full[0]), held);
     s.unblock();
     ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
@@ -1072,11 +1084,67 @@ TEST_P(EosGpuCompletionTest, DuplicateEosAndFullAdmissionDoNotDoublePinOrPublish
     EXPECT_EQ(s.finishes, 1);
     });
 }
+TEST_P(EosGpuCompletionTest, ResponseOnlyPlanSlicesPrefillPrefixAndKeepsCanonicalBoundaries) {
+    ::rtp_llm::test::withDecodePublicationStartup([&] {
+        for (const int offset : {0, 17}) {
+            SCOPED_TRACE(offset);
+            Scenario s(std::get<0>(GetParam()), std::get<1>(GetParam()), true, false, std::get<2>(GetParam()));
+            s.expected_skip_keys = 1;
+            const size_t unit    = 128 * static_cast<size_t>(s.shards);
+            const size_t handoff = unit + static_cast<size_t>(offset);
+            ASSERT_TRUE(s.resource.recordPrefillComputedEnd(static_cast<int64_t>(handoff)));
+            ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
+            ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
+            EXPECT_EQ(s.starts.load(), 1);
+            EXPECT_EQ(s.finishes.load(), 1);
+            EXPECT_EQ(s.requested_keys.load(), static_cast<size_t>(s.count - 1));
+            s.dropRequestRefs();
+        }
+        // Snapshot capture preserves decode_start when no explicit handoff is recorded.
+        {
+            Scenario s(std::get<0>(GetParam()), std::get<1>(GetParam()), true, false, std::get<2>(GetParam()));
+            const size_t unit                  = 128 * static_cast<size_t>(s.shards);
+            s.expected_skip_keys               = 1;
+            s.resource.decode_start            = unit - 1;
+            s.resource.decode_publication_unit = unit;
+            auto endpoint                      = std::make_shared<DecodeEndpoint>();
+            endpoint->start_key                = 1;
+            endpoint->end                      = s.end();
+            BlockIndicesType trimmed_full      = s.full;
+            for (int i = 0; i < s.shards; ++i) {
+                trimmed_full[i] = NULL_BLOCK_IDX;
+            }
+            endpoint->blocks["full"]  = trimmed_full;
+            endpoint->blocks["state"] = s.state;
+            auto pin = [&](const std::string& tag, int first, int end, const BlockIndicesType& blocks) {
+                for (int i = first; i < end; ++i) {
+                    auto page  = std::make_shared<DecodeEndpoint::PageHold>();
+                    page->pool = s.env.pools_by_tag.at(tag);
+                    page->block = blocks[i];
+                    page->pin   = page->pool->pinForRemotePublication(page->block);
+                    endpoint->retained_page_bytes += page->pool->blockSizeBytes();
+                    endpoint->pages[tag].push_back(std::move(page));
+                }
+            };
+            pin("full", s.shards, s.count * s.shards, s.full);
+            const auto state_count = s.env.cache_config.topology().group("state").reuseBlockCount(s.count);
+            const int  first_state = s.count - static_cast<int>(std::min<size_t>(s.count, state_count));
+            pin("state", first_state, s.count, s.state);
+            s.resource.decode_endpoint = std::move(endpoint);
+            ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
+            ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
+            EXPECT_EQ(s.starts.load(), 1);
+            EXPECT_EQ(s.finishes.load(), 1);
+            EXPECT_EQ(s.requested_keys.load(), static_cast<size_t>(s.count - 1));
+            s.dropRequestRefs();
+        }
+    });
+}
 TEST_P(EosGpuCompletionTest, LostCommitAckDoesNotAbortOrQuarantineCompletedGpuTransfer) {
     ::rtp_llm::test::withDecodePublicationStartup([&] {
     Scenario s(std::get<0>(GetParam()), std::get<1>(GetParam()), true, false, std::get<2>(GetParam()));
     s.lose_commit = true;
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
     s.dropRequestRefs();
     EXPECT_EQ(s.finishes, 1);
@@ -1091,10 +1159,9 @@ TEST_P(EosGpuCompletionTest, UnboundedSwaNeverPretendsTwoTailPagesAreEnough) {
     auto     state = s.state;
     state[0]       = NULL_BLOCK_IDX;
     s.resource.setBatchBlocks(0, "state", state);
-    ASSERT_TRUE(s.backend->captureCompletedDecode(s.resource, s.end(), true));
+    ASSERT_TRUE(s.backend->captureCompletedDecodeForTest(s.resource, s.end(), true));
     ASSERT_TRUE(waitForBackendOperationsForTest(*s.backend));
     EXPECT_EQ(s.starts, 0);
-    EXPECT_FALSE(s.resource.decodeCompletionSubmitted());
     });
 }
 INSTANTIATE_TEST_SUITE_P(GenericCPAndIndependentDP,
@@ -1112,5 +1179,233 @@ INSTANTIATE_TEST_SUITE_P(GenericCPAndIndependentDP,
                                            std::make_tuple(8, true, 3),
                                            std::make_tuple(16, false, 1),
                                            std::make_tuple(16, true, 8)));
+TEST(NativeDtopMixedSpanTest, DecodeReleasePublishesAndPrefillMatchesAndReadsSwaWindow) {
+    autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard budget("RTP_LLM_REMOTE_CACHE_DECODE_PENDING_MIB", "1");
+    test::withDecodePublicationStartup([&] {
+        createDevice();
+        CacheConfig cache;
+        cache.dtype              = DataType::TYPE_FP16;
+        cache.layer_num          = 2;
+        cache.seq_size_per_block = 256;
+        const auto full          = test::makeMhaSpec("full", 256, cache.dtype, 1, 1);
+        const auto swa           = test::makeMhaSpec("swa", 256, cache.dtype, 1, 1);
+        const auto full_policy   = defaultCacheGroupPolicy(CacheGroupType::FULL);
+        auto       swa_policy    = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        swa_policy.enable_prefix_reuse = true;
+        swa_policy.sliding_window_size = 512;
+        cache.fromGroupedSpecs({full, swa},
+                               {{0}, {1}},
+                               {CacheGroupType::FULL, CacheGroupType::SWA},
+                               {"full", "swa"},
+                               {full_policy, swa_policy});
+        cache.finalizeBlockNums(32, RuntimeConfig{});
+
+        auto decode_parallel                               = singleRankConfig();
+        decode_parallel.role_type                          = RoleType::DECODE;
+        decode_parallel.prefill_cp_config.prefill_cp_size  = 1;
+        decode_parallel.prefill_cp_config.kv_cache_sharded = false;
+        auto manager = std::make_shared<KVCacheManager>(cache,
+                                                        false,
+                                                        nullptr,
+                                                        KVCacheConfig{},
+                                                        decode_parallel,
+                                                        RuntimeConfig{},
+                                                        SpeculativeExecutionConfig{},
+                                                        PDSepConfig{},
+                                                        CacheStoreConfig{},
+                                                        /*use_device_malloc_block_pool=*/true);
+        ASSERT_TRUE(manager->init());
+
+        BackendEnvironment decode_env;
+        decode_env.cache_config = manager->cacheConfig();
+        const auto& tags        = decode_env.cache_config.groupTags();
+        const auto& pools       = manager->coordinator_manager_->groupBlockPools();
+        ASSERT_EQ(tags.size(), pools.size());
+        for (size_t group = 0; group < tags.size(); ++group) {
+            decode_env.pools_by_tag.emplace(tags[group], pools[group]);
+        }
+
+        auto full_pages = std::make_unique<ScopedReferencedBlocks>(decode_env.pools_by_tag.at("full"), 4);
+        auto swa_pages  = std::make_unique<ScopedReferencedBlocks>(decode_env.pools_by_tag.at("swa"), 4);
+        const CacheKeysType keys{101, 102, 103, 104};
+        BatchKVCacheResource resource;
+        resource.resetBatchSize(1);
+        resource.initGroups(decode_env.cache_config.topologyPtr());
+        resource.setBatchCacheKeys(0, keys);
+        resource.setBatchBlocks(0, "full", full_pages->get());
+        resource.setBatchBlocks(0, "swa", swa_pages->get());
+        resource.decode_publication_unit = manager->decodePublicationUnit(/*allow_linear=*/true);
+        ASSERT_EQ(resource.decode_publication_unit, 256u);
+        resource.decode_release_computed_end = 1024;
+        resource.decode_endpoint             = manager->retainReleasedDecodePages(resource);
+        ASSERT_TRUE(resource.decode_endpoint);
+        EXPECT_EQ(resource.decode_endpoint->end, 1024u);
+        EXPECT_EQ(resource.decode_endpoint->blocks.at("swa"),
+                  (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, swa_pages->get()[2], swa_pages->get()[3]}));
+
+        std::map<std::string, std::string> decode_specs;
+        kv_cache_manager::Locations        committed_locations;
+        auto decode_client = std::make_shared<MockClientWrapper>();
+        EXPECT_CALL(*decode_client, initForPools(_, _, _, _))
+            .WillOnce(Invoke([&](const auto&, auto, const auto& registrations, const auto& registered_tags) {
+                for (size_t i = 0; i < registered_tags.size(); ++i) {
+                    decode_specs.emplace(registered_tags[i], registrations[i].location_spec_name);
+                }
+                return true;
+            }));
+        EXPECT_CALL(*decode_client, shutdown()).Times(1);
+        EXPECT_CALL(*decode_client, getWriteLocation(_, _, _, _, _, _, _))
+            .WillOnce(Invoke([&](const auto&, const auto&, const auto& write_keys, const auto&, const auto&, auto, auto) {
+                EXPECT_EQ(write_keys, keys);
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "swa-window-eos";
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t key = 0; key < write_keys.size(); ++key) {
+                    kv_cache_manager::Location row;
+                    row.push_back({decode_specs.at("full#cp0"), "pace://mixed/full/" + std::to_string(key)});
+                    if (key >= 2) {
+                        row.push_back({decode_specs.at("swa#cp0"), "pace://mixed/swa/" + std::to_string(key)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, location);
+            }));
+        EXPECT_CALL(*decode_client, saveKvCachesForTag(_, _, _, _))
+            .WillRepeatedly(Invoke([&](const auto&, const auto& uris, const auto& buffers, const auto&) {
+                EXPECT_EQ(uris.size(), buffers.size());
+                kv_cache_manager::UriStrVec actual;
+                for (const auto& uri : uris) {
+                    EXPECT_EQ(uri.compare(0, 7, "pace://"), 0);
+                    actual.push_back("pace://actual/" + uri.substr(7));
+                }
+                return std::make_pair(true, actual);
+            }));
+        EXPECT_CALL(*decode_client, finishWrite(_, _, _, _, _))
+            .WillOnce(Invoke([&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                EXPECT_EQ(std::get<kv_cache_manager::BlockMaskOffset>(mask), 4u);
+                committed_locations = locations;
+                return true;
+            }));
+
+        KVCacheConfig settings;
+        settings.kvcm_server_address   = "unused-test-address";
+        settings.kvcm_model_sdk_config = R"([{"type":"pace"}])";
+        RuntimeConfig runtime;
+        runtime.model_name = "DeepSeekV41";
+        SpeculativeExecutionConfig speculation;
+        BackendHandle decode_backend(std::make_unique<MockQuiescentKVCMBackend>(
+            decode_env.cache_config, settings, runtime, decode_parallel, speculation, nullptr, true, nullptr, decode_client));
+        ASSERT_TRUE(initSingleRank(*decode_backend.backend, decode_env));
+        ASSERT_TRUE(decode_backend->captureCompletedDecodeForTest(resource, 1024, true));
+        resource.clearBlocks();
+        full_pages.reset();
+        swa_pages.reset();
+        ASSERT_TRUE(waitForBackendOperationsForTest(*decode_backend.backend));
+        decode_backend->shutdown();
+
+        ASSERT_EQ(committed_locations.size(), 4u);
+        for (size_t key = 0; key < committed_locations.size(); ++key) {
+            EXPECT_EQ(committed_locations[key].size(), key >= 2 ? 2u : 1u) << key;
+        }
+
+        // Prefill matches all 4 canonical keys and filters handles via StorageBackend::isHandleRequired
+        // identically to LoadAsyncContext before invoking readTransaction.
+        BackendEnvironment prefill_env;
+        prefill_env.cache_config = cache;
+        initializeEnvironmentPools(prefill_env, "swa_window_prefill", 32);
+        auto prefill_parallel                               = singleRankConfig();
+        prefill_parallel.role_type                          = RoleType::PREFILL;
+        prefill_parallel.prefill_cp_config.prefill_cp_size  = 1;
+        prefill_parallel.prefill_cp_config.kv_cache_sharded = false;
+        auto prefill_client = std::make_shared<MockClientWrapper>();
+        std::vector<std::string> prefill_registration_tags;
+        EXPECT_CALL(*prefill_client, initForPools(_, _, _, _))
+            .WillOnce(Invoke([&](const auto&, auto, const auto&, const auto& registered_tags) {
+                prefill_registration_tags = registered_tags;
+                return true;
+            }));
+        EXPECT_CALL(*prefill_client, shutdown()).Times(1);
+
+        auto incomplete_locations = committed_locations;
+        incomplete_locations[2].erase(std::remove_if(incomplete_locations[2].begin(),
+                                                     incomplete_locations[2].end(),
+                                                     [&](const auto& unit) {
+                                                         return unit.spec_name == decode_specs.at("swa#cp0");
+                                                     }),
+                                      incomplete_locations[2].end());
+
+        EXPECT_CALL(*prefill_client,
+                    match(_, _, kv_cache_manager::QueryType::QT_BATCH_GET, keys, _, _))
+            .WillOnce(Return(std::make_pair(true, committed_locations)))
+            .WillOnce(Return(std::make_pair(true, incomplete_locations)));
+
+        std::vector<std::pair<std::string, kv_cache_manager::UriStrVec>> pace_load_calls;
+        std::map<std::string, void*>                                     loaded_base_by_uri;
+        EXPECT_CALL(*prefill_client, loadKvCachesForTag(_, _, _, _))
+            .WillOnce(Invoke([&](const auto& tag, const auto& uris, auto& buffers, const auto&) {
+                EXPECT_EQ(uris.size(), buffers.size());
+                for (size_t i = 0; i < uris.size(); ++i) {
+                    EXPECT_EQ(buffers[i].iovs.size(), 1u);
+                    if (!buffers[i].iovs.empty()) {
+                        loaded_base_by_uri[uris[i]] = buffers[i].iovs.front().base;
+                    }
+                }
+                pace_load_calls.emplace_back(tag, uris);
+                return true;
+            }));
+
+        BackendHandle prefill_backend(std::make_unique<MockQuiescentKVCMBackend>(
+            prefill_env.cache_config, settings, runtime, prefill_parallel, speculation, nullptr, false, nullptr, prefill_client));
+        ASSERT_TRUE(initSingleRank(*prefill_backend.backend, prefill_env));
+        ASSERT_FALSE(prefill_registration_tags.empty());
+
+        auto match_req = makeGroupedStorageRequest(prefill_env, keys, 0, std::vector<BlockIdxType>(4, NULL_BLOCK_IDX));
+        auto hit       = match(*prefill_backend.backend, match_req);
+        ASSERT_TRUE(hit.success);
+        EXPECT_EQ(hit.matched_blocks_num, 4u);
+        ASSERT_NE(hit.match_meta, nullptr);
+
+        ScopedReferencedBlocks pf_full(prefill_env.pools_by_tag.at("full"), 4);
+        ScopedReferencedBlocks pf_swa(prefill_env.pools_by_tag.at("swa"), 4);
+        StorageRequest         read_req;
+        read_req.keys = std::make_shared<const CacheKeysType>(keys);
+        read_req.handles.resize(4);
+        for (size_t key = 0; key < 4; ++key) {
+            read_req.handles[key].push_back({"full", pf_full.get()[key]});
+            read_req.handles[key].push_back({"swa", pf_swa.get()[key]});
+            auto& handles = read_req.handles[key];
+            handles.erase(std::remove_if(handles.begin(),
+                                         handles.end(),
+                                         [&](const StorageBlockHandle& handle) {
+                                             return !prefill_backend->isHandleRequired(
+                                                 key, hit.matched_blocks_num, handle.tag);
+                                         }),
+                          handles.end());
+        }
+        ASSERT_TRUE(read(*prefill_backend.backend, std::move(read_req), std::move(hit.match_meta)));
+        ASSERT_TRUE(waitForBackendOperationsForTest(*prefill_backend.backend));
+        ASSERT_EQ(pace_load_calls.size(), 1u);
+        EXPECT_EQ(pace_load_calls.front().first, prefill_registration_tags.front());
+        EXPECT_EQ(pace_load_calls.front().second.size(), 6u);
+        for (size_t key = 0; key < 4; ++key) {
+            const std::string uri      = "pace://actual/mixed/full/" + std::to_string(key);
+            const auto        expected = environmentBuffers(prefill_env, 0, "full", pf_full.get()[key]).front().addr;
+            ASSERT_EQ(loaded_base_by_uri.count(uri), 1u) << uri;
+            EXPECT_EQ(loaded_base_by_uri.at(uri), expected) << uri;
+        }
+        for (size_t key : {size_t{2}, size_t{3}}) {
+            const std::string uri      = "pace://actual/mixed/swa/" + std::to_string(key);
+            const auto        expected = environmentBuffers(prefill_env, 1, "swa", pf_swa.get()[key]).front().addr;
+            ASSERT_EQ(loaded_base_by_uri.count(uri), 1u) << uri;
+            EXPECT_EQ(loaded_base_by_uri.at(uri), expected) << uri;
+        }
+
+        auto miss_hit = match(*prefill_backend.backend, match_req);
+        ASSERT_TRUE(miss_hit.success);
+        EXPECT_EQ(miss_hit.matched_blocks_num, 0u);
+    });
+}
+
 }  // namespace
 }  // namespace rtp_llm

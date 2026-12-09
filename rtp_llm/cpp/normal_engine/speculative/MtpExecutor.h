@@ -9,6 +9,7 @@
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/Executor.h"
+#include "rtp_llm/cpp/engine_base/stream/ResourceContext.h"
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
@@ -93,12 +94,12 @@ public:
                                                              bool linear_attention,
                                                              bool cache_snapshot_ready = false);
     static int               selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
+    static bool              v41AsyncCacheReservationAllowed(const std::string& model_type,
+                                                             RoleType           role_type,
+                                                             int                tp_size,
+                                                             bool               linear_attention);
 
 protected:
-    static bool                          v41AsyncCacheReservationAllowed(const std::string& model_type,
-                                                                         RoleType           role_type,
-                                                                         int                tp_size,
-                                                                         bool               linear_attention);
     static std::shared_ptr<torch::Event> bookkeepingReadyEvent(bool v41_async_reservation,
                                                                const std::shared_ptr<torch::Event>& transfer_event,
                                                                const std::shared_ptr<torch::Event>& draft_event,
@@ -297,8 +298,6 @@ private:
                                MtpMetricsCollector& metrics_collector,
                                int64_t              schedule_time_us);
 
-    void retainDecodePublicationPages(const StreamGroups&, const GptModelInputs&, const GptModelInputs&,
-                                      const speculative::SpeculativeSamplerOutput&);
     GptModelOutputs forwardModel(ModelBase* model, const GptModelInputs& inputs, ModelInputsModelRole role);
 
     std::unique_ptr<ModelBase>                                               model_;
@@ -310,6 +309,9 @@ private:
     bool                                                                     enable_detail_log_       = false;
     int                                                                      tp_rank_                 = 0;
     ParallelismConfig                                                        parallelism_config_;
+    ModelConfig                                                              model_config_;
+    RuntimeConfig                                                            runtime_config_;
+    ResourceContext                                                          fake_resource_context_;
     kmonitor::MetricsReporterPtr                                             metrics_reporter_ = nullptr;
     MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector> tps_reporter_;
     WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector> wall_tps_reporter_;

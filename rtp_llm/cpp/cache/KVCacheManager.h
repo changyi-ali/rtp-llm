@@ -26,7 +26,7 @@
 namespace rtp_llm {
 
 class CPSlotMapper;
-class DSparkPublicationManagerAccess;
+class DecodePublicationManagerAccess;
 class CacheStore;
 class BroadcastManager;
 class PrefillCacheHitMetricsReporter;
@@ -77,7 +77,8 @@ public:
                    const SpeculativeExecutionConfig&  sp_config                    = SpeculativeExecutionConfig{},
                    const PDSepConfig&                 pd_sep_config                = PDSepConfig{},
                    const CacheStoreConfig&            cache_store_config           = CacheStoreConfig{},
-                   bool                               use_device_malloc_block_pool = false);
+                   bool                               use_device_malloc_block_pool = false,
+                   bool                               enable_swa_async_mtp_reservation = false);
     ~KVCacheManager();
 
     // 初始化和配置相关
@@ -101,10 +102,9 @@ public:
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
     // Outputs the resident key-prefix count; ordinary inserts report zero.
     void insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length);
-    bool captureCompletedDecode(const BatchKVCacheResource& resource, size_t computed_end, bool finished = true) const;
     // On success the preparation worker owns the request's block references.
     // The caller must not free them again. Rejection leaves the resource intact.
-    bool tryDeferDSparkPublication(const FreeInfo& free_info, bool append_only);
+    bool tryDeferDecodePublication(const FreeInfo& free_info, bool append_only);
 
     size_t decodePublicationUnit(bool allow_linear = false) const;
     // No writer last-use proof: keep ownership and charge the existing frozen
@@ -114,20 +114,9 @@ public:
     // The caller owns and serializes the request block table through capture.
     std::shared_ptr<PDLoadDestinationHold> holdPDLoadDestination(const GroupBlockIds&           rows,
                                                                  const PDLoadDestinationBlocks& targets) const;
-    // Speculative capture may defer this wait only while the original stream
-    // owns the pages and its final draft-event host wait precedes promotion in
-    // specUpdate. Standalone captures retain their synchronous default.
-    std::shared_ptr<const DecodeEndpoint> retainDecodeEndpoint(const torch::Tensor& physical_ids,
-        const std::vector<std::string>& tags, size_t row, size_t end,
-        const std::shared_ptr<const DecodeEndpoint>& previous = {}, bool defer_writer_wait = false,
-        const torch::Tensor& writer_kernel_ids = {}) const;
-    // Ordinary dispatch has already joined its writer before updating the
-    // stream. Read its host block map without another GPU metadata copy/wait.
-    std::shared_ptr<const DecodeEndpoint> retainDecodeEndpoint(const BatchKVCacheResource& resource,
-        size_t end, const std::shared_ptr<const DecodeEndpoint>& previous = {}) const;
-    // The final speculative writer has retired. Validate still-owned pages from
+    // The final GPU writer has retired. Validate still-owned pages from
     // the finalized BatchKVCacheResource before handing them to asynchronous storage.
-    std::shared_ptr<const DecodeEndpoint> retainReleasedDSparkPages(const BatchKVCacheResource& resource,
+    std::shared_ptr<const DecodeEndpoint> retainReleasedDecodePages(const BatchKVCacheResource& resource,
         std::shared_ptr<StorageCompletionAdmission>* admission = nullptr) const;
 
     // Decode-side P/D admission allocates destination blocks before cache handoff.  When pools are
@@ -140,6 +129,10 @@ public:
 
     int
     singleBatchNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource, int seq_len, int reserve_step) const;
+
+    int     swaMaxMtpAdvance() const;
+    int64_t swaDecodePublicationUnit() const;
+    int     swaRetainedDecodeBlocks(const GroupBase& group, int64_t reserve_step, bool enable_reuse_cache = true) const;
 
     int estimatePeakNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource,
                                int                            seq_len,
@@ -232,10 +225,9 @@ public:
 
 private:
     template<typename ReadGroup>
-    std::shared_ptr<const DecodeEndpoint> retainDecodeEndpointPages(size_t end,
-        const std::shared_ptr<const DecodeEndpoint>& previous, ReadGroup&& read_group,
-        bool defer_writer_wait, bool share_full_prefix = false,
-        const std::unordered_map<std::string, std::vector<size_t>>* release_state_slots = nullptr) const;
+    std::shared_ptr<const DecodeEndpoint> retainDecodeEndpointPages(size_t start_key, size_t end,
+        ReadGroup&& read_group,
+        const std::unordered_map<std::string, std::vector<size_t>>& release_state_slots) const;
     std::function<void()>             allocationChangeCallback() const;
     void                              reportMetricsLoop();
     void                              missingCleanupLoop();
@@ -247,7 +239,8 @@ private:
         std::chrono::steady_clock::time_point completion_deadline = std::chrono::steady_clock::time_point::max()) const;
     TransferTaskRegistry::ForgetResult localForgetTransferCompletion(
         const TransferExecutionTrace& trace_id, bool force = false) const;
-    void initDSparkPublicationHandoff();
+    void initDecodePublicationHandoff();
+    void maybeInitDecodePublicationHandoff();
     bool startFrozenTaskRecovery();
     void stopFrozenTaskRecovery() noexcept;
 
@@ -264,6 +257,8 @@ private:
     const PDSepConfig                  pd_sep_config_;
     const bool                         use_device_malloc_block_pool_;
     const bool                         warmup_;
+    const bool                         enable_swa_async_mtp_reservation_;
+    int64_t                            swa_decode_publication_unit_{0};
     KVCacheEventPublisherPtr           cache_event_publisher_;
     void                               initCacheEventPublisher(std::shared_ptr<KVCacheEventReporter> reporter = nullptr);
     void                               stopCacheEventPublisher();
@@ -279,7 +274,7 @@ private:
     bool                    missing_cleanup_stopped_{false};
     std::thread             missing_cleanup_thread_;
 
-    std::shared_ptr<DSparkPublicationManagerAccess> dspark_publication_access_;
+    std::shared_ptr<DecodePublicationManagerAccess> decode_publication_access_;
     BlockTreeCachePtr                           block_tree_cache_;
     std::shared_ptr<BroadcastManager>           transfer_broadcast_manager_;
     std::unique_ptr<FrozenTaskRecovery>         frozen_task_recovery_;
@@ -288,6 +283,7 @@ private:
 
     mutable std::mutex          cache_store_mutex_;
     std::shared_ptr<CacheStore> cache_store_;
+    mutable std::function<void()> freeze_page_hook_for_test_;
 };
 
 }  // namespace rtp_llm

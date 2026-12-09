@@ -3865,43 +3865,7 @@ TEST_F(MtpExecutorTest, testAcceptLenMetricsQueueOwnsRowsAndRejectsOverflowWitho
 }
 
 #if USING_CUDA
-TEST_F(MtpExecutorTest, DecodeEndpointSkipsFakeAndUnsampledRoundsBeforeWaitingOnTransfer) {
-    autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
-    test::withDecodePublicationStartup([&] {
-        MtpExecutorTestConfig config;
-        config.role_type = RoleType::DECODE;
-        auto components = createMtpExecutorComponents(config);
-        auto& executor = *components.executor;
-        auto stream = createContextStream(components.model_config, components.runtime_config,
-                                          components.resource_context, {0, 1});
-        const auto unit = executor.cache_manager_->decodePublicationUnit();
-        ASSERT_GT(unit, 0u);
-        ASSERT_TRUE(stream->mayCrossDecodePublicationBoundary(unit, executor.propose_step_ + 1));
-        for (int missing = 0; missing < 3; ++missing) {
-            SCOPED_TRACE(missing);
-            GptModelInputs target, draft;
-            target.prefix_lengths = draft.prefix_lengths = torch::zeros({1}, torch::kInt32);
-            target.input_lengths = draft.input_lengths = torch::ones({1}, torch::kInt32);
-            target.kv_cache_block_id = torch::zeros({1, 1, 1}, torch::kInt32);
-            target.is_fake_stream = missing == 0;
-            draft.is_fake_stream = missing == 1;
-            spec::SpeculativeSamplerOutput sampled;
-            if (missing != 2) sampled.accept_len_cpu = torch::ones({1}, torch::kInt32);
-            sampled.transfer_done_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-            ScopedMetricsStreamGate gate(cuda_graph::toGraphStream(executor.collect_metrics_stream_));
-            sampled.transfer_done_event->record(executor.collect_metrics_stream_);
-            executor.retainDecodePublicationPages(StreamGroups({stream}), target, draft, sampled);
-            EXPECT_FALSE(gate.timedOut()) << "idle/unsampled round waited for a transfer event";
-            EXPECT_FALSE(sampled.transfer_done_event->query());
-            EXPECT_FALSE(stream->latestDecodePublicationEndpoint());
-            EXPECT_TRUE(stream->kvCache().decode_provisional_endpoints.empty());
-            gate.release();
-            sampled.transfer_done_event->synchronize();
-        }
-    });
-}
-
-TEST_F(MtpExecutorTest, PureFakeDecodeSkipsPublicationAdmissionAndStillDrainsOnError) {
+TEST_F(MtpExecutorTest, PureFakeDecodeSkipsExecutionStepAdmissionAndStillDrainsOnError) {
     autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
     test::withDecodePublicationStartup([&] {
         runPackedDSparkDecodeCases({{true, 1}, {true, 1.25}});
@@ -3945,11 +3909,11 @@ TEST_F(MtpExecutorTest, PureFakeDecodeSkipsPublicationAdmissionAndStillDrainsOnE
             draft->setForwardObserver([&] {
                 entered_forward = true;
                 for (const auto& stream : streams) {
-                    EXPECT_EQ(stream->async_bookkeeping_->submissions.load(), mixed ? 1u : 0u);
+                    EXPECT_EQ(stream->async_bookkeeping_->active_exec_steps.load(), mixed ? 1u : 0u);
                 }
                 if (!mixed) {
-                    // A failed preparer leaves completion unknown. Unwinding the
-                    // fake round must still join it and retain its tensor owner.
+                    // A completed preparer that threw an exception plus a successful GPU
+                    // drain must not freeze pages or retain unknown_gpu_use.
                     executor.spec_logits_verify_async_runner_.launch(
                         [] { throw std::runtime_error("prepare failed"); });
                 }
@@ -3959,84 +3923,71 @@ TEST_F(MtpExecutorTest, PureFakeDecodeSkipsPublicationAdmissionAndStillDrainsOnE
             ASSERT_TRUE(entered_forward);
             EXPECT_NO_THROW(executor.spec_logits_verify_async_runner_.sync(cuda_graph::graphGetCurrentStream()));
             for (const auto& stream : streams) {
-                EXPECT_EQ(stream->async_bookkeeping_->submissions.load(), 0u);
+                EXPECT_EQ(stream->async_bookkeeping_->active_exec_steps.load(), 0u);
+                EXPECT_FALSE(stream->async_bookkeeping_->unknown_gpu_use);
             }
             if (!mixed) {
                 std::weak_ptr<GenerateStream> retained = fake;
                 streams.clear();
                 fake.reset();
-                auto owner = retained.lock();
-                ASSERT_TRUE(owner);
-                EXPECT_EQ(owner->unknown_decode_publication_.get(), owner.get());
-                EXPECT_FALSE(owner->isActiveFakeDecodeStream());
-                MtpMetricsCollector metrics;
-                EXPECT_TRUE(executor.decodeStep({owner}, metrics).ok());
-                EXPECT_EQ(draft->forwardCount(), 1u);
-                owner->unknown_decode_publication_.reset();  // The injected failure submitted no GPU writer.
+                EXPECT_TRUE(retained.expired());
             }
         }
     });
 }
 
-TEST_F(MtpExecutorTest, DecodeEndpointCapturePinsPendingPagesWithoutWaitingForFinalWriter) {
-    autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
-    test::withDecodePublicationStartup([&] {
-        MtpExecutorTestConfig config;
-        config.role_type = RoleType::DECODE;
-        config.sp_type = SP_TYPE_DSPARK;
-        config.dspark_mask_token_id = 0;
-        config.gen_num_per_cycle = 3;
-        auto components = createMtpExecutorComponents(config);
-        auto& executor = *components.executor;
-        auto context = components.resource_context;
-        context.cache_manager = executor.cache_manager_;
-        auto stream = createContextStream(components.model_config, components.runtime_config, context, {0, 1, 2}, 16);
-        ASSERT_TRUE(stream->initKVBlock().ok());
-        const auto& tags = executor.cache_manager_->cacheConfig().groupTags();
-        ASSERT_EQ(executor.cache_manager_->decodePublicationUnit(), 2u);
-        ASSERT_TRUE(stream->mayCrossDecodePublicationBoundary(2, executor.propose_step_ + 1));
-        size_t slots = 0;
-        for (const auto& tag : tags) slots = std::max(slots, stream->kvCache().blocks(0, tag).size());
-        ASSERT_GE(slots, 2u);
-        GptModelInputs target, draft;
-        target.kv_cache_group_tags = tags;
-        target.prefix_lengths = draft.prefix_lengths = torch::tensor({2}, torch::kInt32);
-        target.input_lengths = draft.input_lengths = torch::tensor({2}, torch::kInt32);
-        target.kv_cache_block_id = torch::full(
-            {static_cast<int64_t>(tags.size()), 1, static_cast<int64_t>(slots)}, NULL_BLOCK_IDX, torch::kInt32);
-        for (size_t group = 0; group < tags.size(); ++group) {
-            const auto& blocks = stream->kvCache().blocks(0, tags[group]);
-            for (size_t slot = 0; slot < blocks.size(); ++slot)
-                target.kv_cache_block_id.data_ptr<int32_t>()[group * slots + slot] = blocks[slot];
-        }
-        draft.last_hidden_states = torch::zeros({1, 1}, torch::kFloat32);
-        spec::SpeculativeSamplerOutput sampled;
-        sampled.accept_len_cpu = torch::tensor({2}, torch::kInt32);
-        sampled.transfer_done_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-        sampled.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
-        sampled.transfer_done_event->synchronize(); // Accept metadata is ready before the final-writer marker.
-        ScopedMetricsStreamGate gate(cuda_graph::graphGetCurrentStream());
-        auto final_writer = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-        final_writer->record(cuda_graph::graphGetCurrentStream());
-        // This invokes the real production capture entry. The pre-optimization
-        // first-capture sync drains the gated stream and trips its watchdog.
-        executor.retainDecodePublicationPages(StreamGroups({stream}), target, draft, sampled);
-        EXPECT_FALSE(gate.timedOut()) << "capture waited for the final writer instead of pinning pending pages";
-        EXPECT_FALSE(final_writer->query());
-        EXPECT_FALSE(stream->kvCache().decode_endpoint);
-        const auto& candidates = stream->kvCache().decode_provisional_endpoints;
-        ASSERT_EQ(candidates.size(), 1u);
-        const auto& pending = candidates.front();
-        ASSERT_TRUE(pending);
-        EXPECT_EQ(pending->end, 4u);
-        ASSERT_FALSE(pending->pages.empty());
-        for (const auto& [tag, holds] : pending->pages) for (const auto& hold : holds) {
-            ASSERT_TRUE(hold); EXPECT_TRUE(hold->pin); EXPECT_EQ(hold->pin.get(), hold->pool.get());
-        }
-        gate.release(); final_writer->synchronize();
-        // A stream marker verifies host-wait placement and exact pins, not model
-        // kernel write ranges, STATE contents, or an end-to-end speedup.
+TEST_F(MtpExecutorTest, RealPrefillAndDecodeProtectGpuReleaseWithDecodePublishDisabled) {
+    autil::EnvGuard disabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "0");
+    MtpExecutorTestConfig config;
+    config.role_type        = RoleType::PDFUSION;
+    config.sp_type          = SP_TYPE_DSPARK;
+    config.dspark_mask_token_id = 0;
+    auto  components        = createMtpExecutorComponents(config);
+    auto& executor          = *components.executor;
+    auto  resources         = components.resource_context;
+    resources.cache_manager = executor.cache_manager_;
+    auto* target            = components.fake_target_model.get();
+    auto* draft             = components.fake_draft_model.get();
+    draft->setSkipInputCheck(true);
+    setupFakeModels(&executor,
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler),
+                    std::move(components.fake_draft_prefill_model));
+
+    // Real decode stream still acquires active_exec_steps even when DECODE_PUBLISH=0 and role=PDFUSION.
+    auto decode_stream = createDecodeStream(components.model_config,
+                                            components.runtime_config,
+                                            resources,
+                                            {0, 1},
+                                            {torch::tensor({{2}}, torch::kInt32), 1, -1, {}, {}});
+    size_t observed_decode_steps = 0;
+    draft->setForwardObserver([&] {
+        observed_decode_steps = decode_stream->async_bookkeeping_->active_exec_steps.load();
+        EXPECT_EQ(decode_stream->kvCache().decode_publication_unit, 0u);
+        throw std::runtime_error("injected draft failure");
     });
+    EXPECT_THROW(executor.process({decode_stream}), std::runtime_error);
+    EXPECT_EQ(observed_decode_steps, 1u);
+    EXPECT_EQ(decode_stream->async_bookkeeping_->active_exec_steps.load(), 0u);
+    EXPECT_FALSE(decode_stream->async_bookkeeping_->unknown_gpu_use);
+
+    // Real prefill stream also acquires active_exec_steps even with DECODE_PUBLISH=0.
+    auto prefill_stream = createContextStream(components.model_config, components.runtime_config, resources, {0, 1, 2});
+    ASSERT_TRUE(prefill_stream->initKVBlock().ok());
+    size_t observed_prefill_steps = 0;
+    target->setSkipInputCheck(true);
+    target->setForwardObserver([&] {
+        observed_prefill_steps = prefill_stream->async_bookkeeping_->active_exec_steps.load();
+        throw std::runtime_error("injected prefill target failure");
+    });
+    MtpMetricsCollector metrics;
+    EXPECT_THROW(executor.prefillStep({prefill_stream}, metrics, 0), std::runtime_error);
+    EXPECT_EQ(observed_prefill_steps, 1u);
+    EXPECT_EQ(prefill_stream->async_bookkeeping_->active_exec_steps.load(), 0u);
+    EXPECT_FALSE(prefill_stream->async_bookkeeping_->unknown_gpu_use);
 }
 
 TEST_F(MtpExecutorTest, testAcceptLenMetricsConsumeReadyPrefixWithoutWaitingOrSkippingPendingGpuRound) {
@@ -5635,7 +5586,7 @@ void MtpExecutorTest::runPackedDSparkDecodeCases(const std::vector<std::pair<boo
         auto* sampler      = components.fake_sampler.get();
         auto* verifier     = components.fake_speculative_sampler.get();
         if (fake) {
-            target_model->setForwardObserver([&] { EXPECT_EQ(stream->async_bookkeeping_->submissions.load(), 0u); });
+            target_model->setForwardObserver([&] { EXPECT_EQ(stream->async_bookkeeping_->active_exec_steps.load(), 0u); });
         }
         setupFakeModels(&executor,
                         std::move(components.fake_target_model),
@@ -5653,7 +5604,7 @@ void MtpExecutorTest::runPackedDSparkDecodeCases(const std::vector<std::pair<boo
         EXPECT_EQ(sampler->forwardCount(), fake ? 0u : 1u);
         EXPECT_EQ(verifier->forwardCount(), fake ? 0u : 1u);
         if (fake) {
-            EXPECT_EQ(stream->async_bookkeeping_->submissions.load(), 0u);
+            EXPECT_EQ(stream->async_bookkeeping_->active_exec_steps.load(), 0u);
             const auto after = stream->getMtpAsyncDeviceState();
             EXPECT_EQ(after.epoch, initial_state.epoch);
             checkTensorEqual(after.next_seq_len_gpu, initial_state.next_seq_len_gpu);
@@ -6205,6 +6156,160 @@ TEST_F(MtpExecutorTest, testDSparkExactJointSmallTopKUsesFullVocabularyTopPAndRe
         for (int i = 3; i < vocab; ++i)
             EXPECT_EQ(d[i], 0.0f);
     }
+}
+
+TEST_F(MtpExecutorTest, UnknownGpuUseSubstitutesFakeStreamToPreventDpSplit) {
+    MtpExecutorTestConfig config;
+    config.role_type                    = RoleType::DECODE;
+    config.sp_type                      = SP_TYPE_DSPARK;
+    config.dspark_mask_token_id         = 0;
+    auto  components                    = createMtpExecutorComponents(config);
+    auto& executor                      = *components.executor;
+    executor.parallelism_config_.dp_size    = 2;
+    executor.parallelism_config_.world_size = 2;
+    auto  resources                     = components.resource_context;
+    resources.cache_manager             = executor.cache_manager_;
+    auto* draft                         = components.fake_draft_model.get();
+    draft->setSkipInputCheck(true);
+    setupFakeModels(&executor,
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler),
+                    std::move(components.fake_draft_prefill_model));
+
+    auto decode_stream = createDecodeStream(components.model_config,
+                                            components.runtime_config,
+                                            resources,
+                                            {0, 1},
+                                            {torch::tensor({{2}}, torch::kInt32), 1, -1, {}, {}});
+    decode_stream->retainUnknownGpuUse(decode_stream);
+
+    bool entered_forward = false;
+    draft->setForwardObserver([&] {
+        entered_forward = true;
+        EXPECT_EQ(decode_stream->async_bookkeeping_->active_exec_steps.load(), 0u);
+        throw std::runtime_error("stop after verifying non-empty DP forward");
+    });
+
+    EXPECT_THROW(executor.process({decode_stream}), std::runtime_error);
+    EXPECT_TRUE(entered_forward);
+    decode_stream->async_bookkeeping_->unknown_gpu_use = false;
+    decode_stream->async_bookkeeping_->unknown_gpu_kv_frozen = false;
+    decode_stream->unknown_gpu_self_hold_.owner.reset();
+    decode_stream->releaseResource();
+}
+
+TEST_F(MtpExecutorTest, FollowerDecodeCleanupWaitsForDraftPrepareBeforeUnwind) {
+    MtpExecutorTestConfig config;
+    config.role_type         = RoleType::DECODE;
+    config.gen_num_per_cycle = 1;
+    auto  components         = createMtpExecutorComponents(config);
+    auto& executor           = *components.executor;
+    executor.tp_rank_        = 1;
+    auto* target             = components.fake_target_model.get();
+    target->setSkipInputCheck(true);
+    setupFakeModels(&executor,
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler),
+                    std::move(components.fake_draft_prefill_model));
+
+    std::atomic<bool> preparer_done{false};
+    bool              entered_target = false;
+    target->setForwardObserver([&] {
+        entered_target = true;
+        executor.draft_prefill_prepare_runner_.launch([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            preparer_done.store(true, std::memory_order_release);
+        });
+        throw std::runtime_error("target verification failed on follower");
+    });
+
+    MtpMetricsCollector metrics;
+    EXPECT_THROW(executor.decodeStep({}, metrics), std::runtime_error);
+    EXPECT_TRUE(entered_target);
+    EXPECT_TRUE(preparer_done.load(std::memory_order_acquire));
+}
+
+TEST_F(MtpExecutorTest, DpRankSubstitutesFakeDecodeWhenLogitsCompatibilityDropsAllStreams) {
+    MtpExecutorTestConfig config;
+    config.role_type                        = RoleType::DECODE;
+    config.sp_type                          = SP_TYPE_DSPARK;
+    config.dspark_mask_token_id             = 0;
+    auto  components                        = createMtpExecutorComponents(config);
+    auto& executor                          = *components.executor;
+    executor.parallelism_config_.dp_size    = 2;
+    executor.parallelism_config_.world_size = 2;
+    auto  resources                         = components.resource_context;
+    resources.cache_manager                 = executor.cache_manager_;
+    auto* draft                             = components.fake_draft_model.get();
+    draft->setSkipInputCheck(true);
+    setupFakeModels(&executor,
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler),
+                    std::move(components.fake_draft_prefill_model));
+
+    auto decode_stream = createDecodeStream(components.model_config,
+                                            components.runtime_config,
+                                            resources,
+                                            {0, 1},
+                                            {torch::tensor({{2}}, torch::kInt32), 1, -1, {}, {}});
+    decode_stream->logits_processor_list_.push_back(std::make_shared<IncompatibleMtpProcessor>());
+
+    bool entered_forward = false;
+    draft->setForwardObserver([&] {
+        entered_forward = true;
+        throw std::runtime_error("stop after verifying non-empty DP forward");
+    });
+
+    EXPECT_THROW(executor.process({decode_stream}), std::runtime_error);
+    EXPECT_TRUE(entered_forward);
+    EXPECT_TRUE(decode_stream->hasError());
+}
+
+TEST_F(MtpExecutorTest, DpRankPdfusionSubstitutesFakePrefillWhenLogitsCompatibilityDropsAllPrefillStreams) {
+    MtpExecutorTestConfig config;
+    config.role_type                        = RoleType::PDFUSION;
+    config.sp_type                          = SP_TYPE_DSPARK;
+    config.dspark_mask_token_id             = 0;
+    auto  components                        = createMtpExecutorComponents(config);
+    auto& executor                          = *components.executor;
+    executor.parallelism_config_.dp_size    = 2;
+    executor.parallelism_config_.world_size = 2;
+    auto  resources                         = components.resource_context;
+    resources.cache_manager                 = executor.cache_manager_;
+    auto* target                            = components.fake_target_model.get();
+    auto* draft                             = components.fake_draft_model.get();
+    target->setSkipInputCheck(true);
+    draft->setSkipInputCheck(true);
+    setupFakeModels(&executor,
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler),
+                    std::move(components.fake_draft_prefill_model));
+
+    auto prefill_stream = createContextStream(components.model_config, components.runtime_config, resources, {0, 1, 2});
+    ASSERT_TRUE(prefill_stream->initKVBlock().ok());
+    prefill_stream->logits_processor_list_.push_back(std::make_shared<IncompatibleMtpProcessor>());
+
+    bool entered_prefill_forward = false;
+    target->setForwardObserver([&] {
+        entered_prefill_forward = true;
+        throw std::runtime_error("stop after verifying non-empty DP prefill forward");
+    });
+
+    EXPECT_THROW(executor.process({prefill_stream}), std::runtime_error);
+    EXPECT_TRUE(entered_prefill_forward);
+    EXPECT_TRUE(prefill_stream->hasError());
 }
 
 }  // namespace rtp_llm

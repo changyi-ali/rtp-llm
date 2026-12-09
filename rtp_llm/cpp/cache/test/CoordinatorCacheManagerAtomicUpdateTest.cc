@@ -96,16 +96,11 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, AtomicRemapPreservesRequestEosAn
     ASSERT_EQ(blocks.size(), 2u);
     auto resource = createBatchKVCacheResource(1, config);
     resource->setBatchBlocks(0, "default", blocks);
-    const auto eos = BatchKVCacheResource::DecodePublicationClock::now();
-    resource->recordDecodePublicationEos(eos);
     ASSERT_TRUE(resource->recordPrefillComputedEnd(3));
-    resource->decodeCompletionSubmitted() = true;
     std::vector<TaggedBlockIdPair> mapping;
     ASSERT_TRUE(allocator_->updateKVBlock(resource, {0}, /*copy_last_block=*/false, mapping));
     EXPECT_EQ(resource->blocks(0, "default"), blocks);
-    EXPECT_EQ(resource->decodePublicationEos(), eos);
     EXPECT_EQ(resource->prefillComputedEnd(), 3);
-    EXPECT_TRUE(resource->decodeCompletionSubmitted());
     allocator_->free(FreeInfo{resource, nullptr});
 }
 
@@ -584,10 +579,8 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, RetainedBeamsMoveBlockViewsAndMe
 
     std::vector<TaggedBlockIdPair> mapping;
     ASSERT_TRUE(resource->recordPrefillComputedEnd(8));
-    resource->decodeCompletionSubmitted() = true;
     ASSERT_TRUE(allocator_->updateKVBlock(resource, {1, 0}, true, mapping));
     EXPECT_EQ(resource->prefillComputedEnd(), 8);
-    EXPECT_TRUE(resource->decodeCompletionSubmitted());
     EXPECT_TRUE(mapping.empty());
     for (int i = 0; i < 2; ++i) {
         EXPECT_EQ(&resource->mutableBlockIds(i, "default"), before[1 - i]);
@@ -758,6 +751,191 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, Expands128To1200BeamsWithSharedO
         EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
         EXPECT_EQ(pool->referencedBlocksNum(), 0u);
     }
+}
+
+TEST_F(CoordinatorCacheManagerAtomicUpdateTest, MultiGroupFreeRetryAfterPartialFailureDoesNotDoubleDecRef) {
+    CacheConfig config;
+    config.dtype              = DataType::TYPE_FP16;
+    config.layer_num          = 2;
+    config.seq_size_per_block = 4;
+    config.fromGroupedSpecs({makeMhaSpec("g0", 4, config.dtype, 1, 1), makeMhaSpec("g1", 4, config.dtype, 1, 1)},
+                            {{0}, {1}},
+                            {CacheGroupType::FULL, CacheGroupType::FULL},
+                            {"g0", "g1"});
+    config.finalizeBlockNums(4, RuntimeConfig{});
+    allocator_ = std::make_shared<TestAllocator>(config, AllocationType::HOST);
+    ASSERT_TRUE(allocator_->init());
+
+    const auto& pools = allocator_->groupBlockPools();
+    ASSERT_EQ(pools.size(), 2u);
+    const auto pool0 = pools[0];
+    const auto pool1 = pools[1];
+
+    const auto g0_blocks = allocateRequestBlocks(pool0, 2);
+    const auto g1_blocks = allocateRequestBlocks(pool1, 2);
+    ASSERT_EQ(g0_blocks.size(), 2u);
+    ASSERT_EQ(g1_blocks.size(), 2u);
+
+    auto resource = createBatchKVCacheResource(2, config);
+    resource->setBatchBlocks(0, "g0", {g0_blocks[0]});
+    resource->setBatchBlocks(0, "g1", {g1_blocks[0]});
+    resource->setBatchBlocks(1, "g0", {g0_blocks[1]});
+    resource->setBatchBlocks(1, "g1", {g1_blocks[1]});
+
+    // Inject a failure specifically when freeing batch 1 group g1 by moving g1_blocks[1]
+    // from REQUEST ref to PD_CONNECTOR ref, so earlier groups/batches are released cleanly.
+    pool1->incRef(g1_blocks[1], DeviceBlockRefType::PD_CONNECTOR);
+    pool1->decRef(g1_blocks[1], DeviceBlockRefType::REQUEST);
+
+    EXPECT_ANY_THROW(allocator_->free(FreeInfo{resource, nullptr}));
+    EXPECT_EQ(resource->curBlocksNum(), 0);
+    EXPECT_TRUE(resource->blocks(0, "g0").empty());
+    EXPECT_TRUE(resource->blocks(0, "g1").empty());
+    EXPECT_TRUE(resource->blocks(1, "g0").empty());
+    EXPECT_EQ(resource->blocks(1, "g1"), (BlockIndicesType{g1_blocks[1]}));
+    EXPECT_EQ(pool0->freeBlocksNum(), pool0->totalBlocksNum());
+    EXPECT_EQ(pool0->referencedBlocksNum(), 0u);
+    EXPECT_EQ(pool1->referencedBlocksNum(), 0u);
+    EXPECT_EQ(pool1->referencedBlocksNum(DeviceBlockRefType::PD_CONNECTOR), 1u);
+
+    // Restore REQUEST ownership on g1_blocks[1] and retry free(): cleared rows must not double-decRef.
+    pool1->incRef(g1_blocks[1], DeviceBlockRefType::REQUEST);
+    pool1->decRef(g1_blocks[1], DeviceBlockRefType::PD_CONNECTOR);
+
+    EXPECT_NO_THROW(allocator_->free(FreeInfo{resource, nullptr}));
+    EXPECT_TRUE(resource->blocks(1, "g1").empty());
+    EXPECT_EQ(pool0->freeBlocksNum(), pool0->totalBlocksNum());
+    EXPECT_EQ(pool0->referencedBlocksNum(), 0u);
+    EXPECT_EQ(pool1->freeBlocksNum(), pool1->totalBlocksNum());
+    EXPECT_EQ(pool1->referencedBlocksNum(), 0u);
+}
+
+TEST_F(CoordinatorCacheManagerAtomicUpdateTest, MultiGroupFreeSeparatesPreAndPostCommitCallbackExceptions) {
+    CacheConfig config;
+    config.dtype              = DataType::TYPE_FP16;
+    config.layer_num          = 2;
+    config.seq_size_per_block = 4;
+    config.fromGroupedSpecs({makeMhaSpec("g0", 4, config.dtype, 1, 1), makeMhaSpec("g1", 4, config.dtype, 1, 1)},
+                            {{0}, {1}},
+                            {CacheGroupType::FULL, CacheGroupType::FULL},
+                            {"g0", "g1"});
+    config.finalizeBlockNums(4, RuntimeConfig{});
+    allocator_ = std::make_shared<TestAllocator>(config, AllocationType::HOST);
+    ASSERT_TRUE(allocator_->init());
+
+    const auto& pools = allocator_->groupBlockPools();
+    ASSERT_EQ(pools.size(), 2u);
+    const auto pool0 = pools[0];
+    const auto pool1 = pools[1];
+
+    const auto b0 = allocateRequestBlocks(pool0, 1);
+    const auto b1 = allocateRequestBlocks(pool1, 1);
+    ASSERT_EQ(b0.size(), 1u);
+    ASSERT_EQ(b1.size(), 1u);
+
+    auto resource = createBatchKVCacheResource(1, config);
+    resource->setBatchBlocks(0, "g0", b0);
+    resource->setBatchBlocks(0, "g1", b1);
+    resource->decode_publication_unit = 4;
+    resource->decode_endpoint         = std::make_shared<DecodeEndpoint>();
+
+    // 1. Post-commit throw inside capacity callback on pool0: g0 refs already decremented,
+    //    so row g0 must be cleared and not double-decRef on retry.
+    bool throw_post_commit = true;
+    pool0->setCapacityChangeCallback([&] {
+        if (throw_post_commit) {
+            throw std::runtime_error("post-commit callback failure");
+        }
+    });
+
+    // 2. Pre-commit copy throw (std::bad_alloc) and post-commit invoke throw on pool1:
+    //    pre-commit leaves g1 untouched; post-commit on the last nonempty row must clear decode metadata.
+    struct FailingCopyObserver {
+        std::shared_ptr<bool> fail_copy;
+        std::shared_ptr<bool> fail_call;
+        FailingCopyObserver(std::shared_ptr<bool> copy_flag, std::shared_ptr<bool> call_flag):
+            fail_copy(std::move(copy_flag)), fail_call(std::move(call_flag)) {}
+        FailingCopyObserver(const FailingCopyObserver& other):
+            fail_copy(other.fail_copy), fail_call(other.fail_call) {
+            if (*fail_copy) {
+                throw std::bad_alloc();
+            }
+        }
+        FailingCopyObserver(FailingCopyObserver&&) noexcept = default;
+        void operator()() const {
+            if (*fail_call) {
+                throw std::runtime_error("last-row post-commit callback failure");
+            }
+        }
+    };
+    auto fail_copy = std::make_shared<bool>(false);
+    auto fail_call = std::make_shared<bool>(false);
+    pool1->setCapacityChangeCallback(FailingCopyObserver(fail_copy, fail_call));
+    *fail_copy = true;
+
+    EXPECT_THROW(allocator_->free(FreeInfo{resource, nullptr}), std::runtime_error);
+    EXPECT_TRUE(resource->blocks(0, "g0").empty());
+    EXPECT_EQ(pool0->freeBlocksNum(), pool0->totalBlocksNum());
+    EXPECT_EQ(pool0->referencedBlocksNum(), 0u);
+    EXPECT_EQ(resource->blocks(0, "g1"), b1);
+    EXPECT_EQ(pool1->referencedBlocksNum(), 1u);
+    EXPECT_NE(resource->decode_endpoint, nullptr);
+
+    throw_post_commit = false;
+    EXPECT_THROW(allocator_->free(FreeInfo{resource, nullptr}), std::bad_alloc);
+    EXPECT_TRUE(resource->blocks(0, "g0").empty());
+    EXPECT_EQ(resource->blocks(0, "g1"), b1);
+    EXPECT_EQ(pool1->referencedBlocksNum(), 1u);
+
+    *fail_copy = false;
+    *fail_call = true;
+    EXPECT_THROW(allocator_->free(FreeInfo{resource, nullptr}), std::runtime_error);
+    pool0->setCapacityChangeCallback({});
+    pool1->setCapacityChangeCallback({});
+    EXPECT_FALSE(resource->hasAnyBlocks());
+    EXPECT_EQ(resource->decode_endpoint, nullptr);
+    EXPECT_EQ(resource->decode_publication_unit, 0u);
+    EXPECT_NO_THROW(allocator_->free(FreeInfo{resource, nullptr}));
+    EXPECT_EQ(resource->curBlocksNum(), 0);
+    EXPECT_EQ(pool0->freeBlocksNum(), pool0->totalBlocksNum());
+    EXPECT_EQ(pool0->referencedBlocksNum(), 0u);
+    EXPECT_EQ(pool1->freeBlocksNum(), pool1->totalBlocksNum());
+    EXPECT_EQ(pool1->referencedBlocksNum(), 0u);
+}
+
+TEST_F(CoordinatorCacheManagerAtomicUpdateTest, SingleFullGroupFreePostCommitCallbackExceptionAvoidsDoubleDecRef) {
+    auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/5, /*seq_size_per_block=*/4);
+    allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
+    ASSERT_TRUE(allocator_->init());
+    auto       pool   = allocator_->groupBlockPools().front();
+    const auto blocks = allocateRequestBlocks(pool, 2);
+    ASSERT_EQ(blocks.size(), 2u);
+
+    auto resource = createBatchKVCacheResource(2, config);
+    resource->setBatchBlocks(0, "default", blocks);
+    resource->setBatchBlocks(1, "default", blocks);
+    pool->incRef(blocks);
+    resource->decode_publication_unit = 4;
+    resource->decode_endpoint         = std::make_shared<DecodeEndpoint>();
+
+    bool throw_post_commit = true;
+    pool->setCapacityChangeCallback([&] {
+        if (throw_post_commit) {
+            throw std::runtime_error("single-full post-commit callback failure");
+        }
+    });
+
+    EXPECT_THROW(allocator_->free(FreeInfo{resource, nullptr}), std::runtime_error);
+    pool->setCapacityChangeCallback({});
+    EXPECT_FALSE(resource->hasAnyBlocks());
+    EXPECT_EQ(resource->decode_endpoint, nullptr);
+    EXPECT_EQ(resource->decode_publication_unit, 0u);
+    EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
+    EXPECT_EQ(pool->referencedBlocksNum(), 0u);
+
+    EXPECT_NO_THROW(allocator_->free(FreeInfo{resource, nullptr}));
+    EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
+    EXPECT_EQ(pool->referencedBlocksNum(), 0u);
 }
 
 }  // namespace

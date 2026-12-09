@@ -73,6 +73,29 @@ void appendPoolSummary(std::ostringstream&          os,
        << ", blocks=" << pool_config.physical_block_count;
 }
 
+int saturatingAddToInt(int64_t a, int64_t b) {
+    constexpr int64_t kIntMax = std::numeric_limits<int>::max();
+    if (a >= kIntMax || b >= kIntMax) {
+        return std::numeric_limits<int>::max();
+    }
+    const int64_t lhs = std::max<int64_t>(0, a);
+    const int64_t rhs = std::max<int64_t>(0, b);
+    return lhs > kIntMax - rhs ? std::numeric_limits<int>::max() : static_cast<int>(lhs + rhs);
+}
+
+int saturatingMulToInt(int64_t a, int64_t b) {
+    constexpr int64_t kIntMax = std::numeric_limits<int>::max();
+    const int64_t     lhs     = std::max<int64_t>(0, a);
+    const int64_t     rhs     = std::max<int64_t>(0, b);
+    if (lhs == 0 || rhs == 0) {
+        return 0;
+    }
+    if (lhs > kIntMax / rhs) {
+        return std::numeric_limits<int>::max();
+    }
+    return static_cast<int>(lhs * rhs);
+}
+
 }  // namespace
 
 CoordinatorCacheManager::~CoordinatorCacheManager() {
@@ -253,7 +276,7 @@ int CoordinatorCacheManager::estimateBatchPeakNeedBlocks(const BatchKVCacheResou
     // current partial tail before it can diverge.
     const int expanded_sequences = target_width - current_batch_size;
     const int tail_copy_blocks   = expanded_sequences > 0 && seq_len % seqSizePerBlock() != 0 ? expanded_sequences : 0;
-    return target_width * per_sequence_growth + tail_copy_blocks;
+    return saturatingAddToInt(saturatingMulToInt(target_width, per_sequence_growth), tail_copy_blocks);
 }
 
 void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_cache) {
@@ -799,7 +822,7 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
         if (!malloc_info.enable_remove_skipped_blocks) {
             return {true, 0};
         }
-        if (kv_resource->dspark_decode_publication_unit && !kv_resource->dspark_release_provenance_lost
+        if (kv_resource->decode_publication_unit && !kv_resource->decode_release_provenance_lost
             && batch_size == 1) {
             try {
                 for (size_t group_id = 0; group_id < kv_cache_groups_.size(); ++group_id) {
@@ -808,12 +831,12 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                     const auto& tag = config_.groupTags()[group_id];
                     if (config_.topology().group(tag).policy.group_type == CacheGroupType::FULL) continue;
                     for (size_t slot : filled)
-                        kv_resource->dspark_state_backfills[tag][slot] = static_cast<size_t>(raw_seq_len);
+                        kv_resource->decode_state_backfills[tag][slot] = static_cast<size_t>(raw_seq_len);
                 }
             } catch (const std::bad_alloc&) {
                 // Publication is optional; keep the successful allocator
                 // transaction and decline capture when provenance is lost.
-                kv_resource->dspark_release_provenance_lost = true;
+                kv_resource->decode_release_provenance_lost = true;
             }
         }
         for (int b = 0; b < batch_size; ++b) {
@@ -863,7 +886,7 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
 
 void CoordinatorCacheManager::free(const FreeInfo& free_info) {
     auto& kv_cache_resource = free_info.batch_kv_cache_resource;
-    if (kv_cache_resource->curBlocksNum() == 0) {
+    if (!kv_cache_resource->hasAnyBlocks()) {
         return;
     }
 
@@ -872,8 +895,7 @@ void CoordinatorCacheManager::free(const FreeInfo& free_info) {
                             "cache allocator group count mismatch: allocators=%zu topology=%zu",
                             kv_cache_groups_.size(),
                             group_tags.size());
-    std::vector<std::vector<const BlockIndicesType*>> blocks_by_batch;
-    blocks_by_batch.reserve(static_cast<size_t>(kv_cache_resource->batchSize()));
+    size_t total_blocks = 0;
     for (int batch_id = 0; batch_id < kv_cache_resource->batchSize(); ++batch_id) {
         const auto& resource = kv_cache_resource->cacheResource(batch_id);
         resource.groupBlockIds().validate();
@@ -882,20 +904,16 @@ void CoordinatorCacheManager::free(const FreeInfo& free_info) {
                                 batch_id,
                                 resource.groupNums(),
                                 group_tags.size());
-        auto& blocks_by_group = blocks_by_batch.emplace_back();
-        blocks_by_group.reserve(group_tags.size());
-        for (const auto& tag : group_tags) {
-            blocks_by_group.push_back(&resource.blocks(tag));
-        }
+        total_blocks += static_cast<size_t>(resource.maxBlocksNum());
     }
 
     if (group_tags.size() == 1 && config_.group(group_tags.front()).policy.group_type == CacheGroupType::FULL) {
         // Release all beam ownership in one pool transaction, preserving other
         // requests and tree/transfer holds. The callback runs outside the pool lock.
         std::unordered_map<BlockIdxType, int> counts;
-        counts.reserve(kv_cache_resource->curBlocksNum() + kv_cache_resource->batchSize());
-        for (const auto& blocks_by_group : blocks_by_batch) {
-            for (const auto block : *blocks_by_group.front()) {
+        counts.reserve(std::min(total_blocks, group_block_pools_.front()->totalBlocksNum()));
+        for (int batch_id = 0; batch_id < kv_cache_resource->batchSize(); ++batch_id) {
+            for (const auto block : kv_cache_resource->cacheResource(batch_id).blocks(group_tags.front())) {
                 if (!isNullBlockIdx(block)) {
                     auto& count = counts[block];
                     RTP_LLM_CHECK(count < std::numeric_limits<int>::max());
@@ -910,28 +928,42 @@ void CoordinatorCacheManager::free(const FreeInfo& free_info) {
         }
         BlockIndicesType replacements;
         int              required_free_blocks = 0;
-        const bool       released =
-            group_block_pools_.front()->tryReplaceRequestReferences(updates, 0, replacements, required_free_blocks);
+        bool             committed            = false;
+        bool             released             = false;
+        try {
+            released = group_block_pools_.front()->tryReplaceRequestReferences(
+                updates, 0, replacements, required_free_blocks, &committed);
+        } catch (...) {
+            if (committed) {
+                kv_cache_resource->clearBlocks();
+            }
+            throw;
+        }
         RTP_LLM_CHECK_WITH_INFO(released, "releasing request references must not require free capacity");
         kv_cache_resource->clearBlocks();
         return;
     }
-    for (const auto& blocks_by_group : blocks_by_batch) {
+    for (int batch_id = 0; batch_id < kv_cache_resource->batchSize(); ++batch_id) {
         for (size_t group_id = 0; group_id < group_tags.size(); ++group_id) {
-            kv_cache_groups_[group_id]->unreference(*blocks_by_group[group_id]);
+            auto& row = kv_cache_resource->mutableBlockIds(batch_id, group_tags[group_id]);
+            if (!row.blocks().empty()) {
+                bool committed = false;
+                try {
+                    kv_cache_groups_[group_id]->unreference(row.blocks(), DeviceBlockRefType::REQUEST, &committed);
+                } catch (...) {
+                    if (committed) {
+                        row.resize(0, 0);
+                        if (!kv_cache_resource->hasAnyBlocks()) {
+                            kv_cache_resource->clearBlocks();
+                        }
+                    }
+                    throw;
+                }
+                row.resize(0, 0);
+            }
         }
     }
     kv_cache_resource->clearBlocks();
-}
-
-bool CoordinatorCacheManager::captureCompletedDecode(const BatchKVCacheResource& resource,
-                                                     size_t                      computed_end,
-                                                     bool                        decode_finished) const {
-    if (!block_tree_cache_) {
-        return false;
-    }
-    const auto backend = block_tree_cache_->storageBackend();
-    return backend && backend->captureCompletedDecode(resource, computed_end, decode_finished);
 }
 
 std::shared_ptr<StorageCompletionAdmission> CoordinatorCacheManager::reserveDecodePublication(size_t bytes) const {
@@ -1505,12 +1537,12 @@ int CoordinatorCacheManager::getNeedBlocks(const MallocInfo& malloc_info) const 
         const int   group_common_seq = cpEffectiveSeqLenForGroup(cp_mapper, config_, tag, raw_common_seq_len);
         const int   group_seq_len    = cpEffectiveSeqLenForGroup(cp_mapper, config_, tag, raw_seq_len);
         const int   reuse_blocks_len = reuse_enabled ? malloc_info.batch_kv_cache_resource->blocksNum(0, tag) : 0;
-        const auto  need =
+        const auto need =
             group->getNeedBlocks(group_common_seq, group_seq_len, reserve_step, reuse_blocks_len, reuse_enabled);
-        common_blocks_total += need.common_blocks;
-        extra_blocks_total += need.extra_blocks;
+        common_blocks_total = saturatingAddToInt(common_blocks_total, need.common_blocks);
+        extra_blocks_total  = saturatingAddToInt(extra_blocks_total, need.extra_blocks);
     }
-    return common_blocks_total + batch_size * extra_blocks_total;
+    return saturatingAddToInt(common_blocks_total, saturatingMulToInt(batch_size, extra_blocks_total));
 }
 
 int CoordinatorCacheManager::estimatePeakNeedBlocks(const KVCacheResource& kv_cache_resource,
@@ -1518,11 +1550,20 @@ int CoordinatorCacheManager::estimatePeakNeedBlocks(const KVCacheResource& kv_ca
                                                     int                    remaining_tokens,
                                                     int                    reserve_step,
                                                     bool                   enable_reuse_cache) const {
+    const int extra_horizon =
+        swa_max_mtp_advance_ > 0 ? saturatingAddToInt(swa_max_mtp_advance_, swa_max_mtp_advance_) : 0;
     int need_blocks = 0;
     for (int group_id = 0; group_id < config_.groupNums(); ++group_id) {
-        const auto& tag = config_.groupTags()[static_cast<size_t>(group_id)];
-        need_blocks += kv_cache_groups_[static_cast<size_t>(group_id)]->estimatePeakNeedBlocks(
-            seq_len, kv_cache_resource.blocks(tag), remaining_tokens, reserve_step, enable_reuse_cache);
+        const auto& tag   = config_.groupTags()[static_cast<size_t>(group_id)];
+        const auto& group = kv_cache_groups_[static_cast<size_t>(group_id)];
+        const int   group_remaining_tokens =
+            (group->policy().group_type == CacheGroupType::FULL && remaining_tokens > 0 && extra_horizon > 0)
+                ? saturatingAddToInt(remaining_tokens, extra_horizon)
+                : remaining_tokens;
+        need_blocks = saturatingAddToInt(
+            need_blocks,
+            group->estimatePeakNeedBlocks(
+                seq_len, kv_cache_resource.blocks(tag), group_remaining_tokens, reserve_step, enable_reuse_cache));
     }
     return need_blocks;
 }
@@ -1533,10 +1574,18 @@ int CoordinatorCacheManager::estimateInitialBatchPeakNeedBlocks(int  seq_len,
                                                                 int  reserve_step,
                                                                 bool enable_reuse_cache,
                                                                 int  target_batch_size) const {
+    const int extra_horizon =
+        swa_max_mtp_advance_ > 0 ? saturatingAddToInt(swa_max_mtp_advance_, swa_max_mtp_advance_) : 0;
     int peak_blocks = 0;
     for (const auto& group : kv_cache_groups_) {
-        peak_blocks += group->estimateInitialBatchPeakNeedBlocks(
-            seq_len, common_seq_len, remaining_tokens, reserve_step, enable_reuse_cache, target_batch_size);
+        const int group_remaining_tokens =
+            (group->policy().group_type == CacheGroupType::FULL && remaining_tokens > 0 && extra_horizon > 0)
+                ? saturatingAddToInt(remaining_tokens, extra_horizon)
+                : remaining_tokens;
+        peak_blocks = saturatingAddToInt(
+            peak_blocks,
+            group->estimateInitialBatchPeakNeedBlocks(
+                seq_len, common_seq_len, group_remaining_tokens, reserve_step, enable_reuse_cache, target_batch_size));
     }
     return peak_blocks;
 }
@@ -1586,8 +1635,10 @@ int CoordinatorCacheManager::singleBatchNeedBlocks(const BatchKVCacheResourcePtr
         const auto& tag               = config_.groupTags()[static_cast<size_t>(group_id)];
         const int   effective_seq_len = cpEffectiveSeqLenForGroup(cp_slot_mapper_, config_, tag, seq_len);
         const int   cur_blocks        = batch_kv_cache_resource->blocksNum(0, tag);
-        need_blocks +=
-            kv_cache_groups_[static_cast<size_t>(group_id)]->needBlocksNum(effective_seq_len, cur_blocks, reserve_step);
+        need_blocks                   = saturatingAddToInt(
+            need_blocks,
+            kv_cache_groups_[static_cast<size_t>(group_id)]->needBlocksNum(
+                effective_seq_len, cur_blocks, reserve_step));
     }
     return need_blocks;
 }
@@ -1659,8 +1710,12 @@ bool CoordinatorCacheManager::doInit() {
                 cache_group, group_pool, group_id, config_.reuse_cache_tail_blocks);
             linear_group_ids_.push_back(group_id);
         } else if (group_type == CacheGroupType::SWA) {
-            group =
-                std::make_shared<SWACacheManager>(cache_group, group_pool, group_id, config_.reuse_cache_tail_blocks);
+            group = std::make_shared<SWACacheManager>(cache_group,
+                                                      group_pool,
+                                                      group_id,
+                                                      config_.reuse_cache_tail_blocks,
+                                                      swa_max_mtp_advance_,
+                                                      swa_decode_publication_unit_);
             swa_group_ids_.push_back(group_id);
         } else {
             group = std::make_shared<FullCacheManager>(cache_group, group_pool, group_id);
@@ -2123,8 +2178,13 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
                                                                        group_reuse_blocks_len,
                                                                        reuse_enabled,
                                                                        group_required_positions);
-        const int    need_blocks    = need.common_blocks + batch_size * need.extra_blocks;
-        const size_t planned_blocks = static_cast<size_t>(std::max(need_blocks, 0));
+        const uint64_t common_u64 = static_cast<uint64_t>(std::max(need.common_blocks, 0));
+        const uint64_t extra_u64  = static_cast<uint64_t>(std::max(need.extra_blocks, 0));
+        const uint64_t batch_u64  = static_cast<uint64_t>(std::max(batch_size, 0));
+        const size_t   planned_blocks =
+            (extra_u64 > 0 && batch_u64 > (std::numeric_limits<size_t>::max() - common_u64) / extra_u64) ?
+                std::numeric_limits<size_t>::max() :
+                static_cast<size_t>(common_u64 + batch_u64 * extra_u64);
 
         const auto&  pool         = group_block_pools_[group_index];
         const size_t total_blocks = pool->totalBlocksNum();
@@ -2254,17 +2314,17 @@ void CoordinatorCacheManager::logMallocFailure(const MallocInfo& malloc_info,
         const auto   group_type    = group.policy.group_type;
         const int    group_seq_len = cpEffectiveSeqLenForReserve(cp_mapper, config_, group.tag, planning_raw_seq_len);
 
-        int    need_blocks          = 0;
-        int    need_slots           = 0;
-        size_t current_slots        = 0;
-        size_t current_valid_blocks = 0;
+        int64_t need_blocks          = 0;
+        int64_t need_slots           = 0;
+        size_t  current_slots        = 0;
+        size_t  current_valid_blocks = 0;
         for (int batch_id = 0; batch_id < batch_size; ++batch_id) {
             const auto& blocks = resource->blocks(batch_id, group.tag);
             current_slots += blocks.size();
             current_valid_blocks += static_cast<size_t>(std::count_if(
                 blocks.begin(), blocks.end(), [](auto block) { return !isNullBlockIdx(block) && block > 0; }));
-            need_slots += kv_cache_groups_[group_index]->needBlocksNum(
-                group_seq_len, static_cast<int>(blocks.size()), reserve_step);
+            need_slots += static_cast<int64_t>(kv_cache_groups_[group_index]->needBlocksNum(
+                group_seq_len, static_cast<int>(blocks.size()), reserve_step));
         }
         if (incremental) {
             // Dense groups materialize every logical slot. Sparse groups
@@ -2281,22 +2341,32 @@ void CoordinatorCacheManager::logMallocFailure(const MallocInfo& malloc_info,
             const int  reuse_blocks_len = malloc_info.reuse_cache ? resource->blocksNum(0, group.tag) : 0;
             const auto need             = kv_cache_groups_[group_index]->getNeedBlocks(
                 group_common_len, group_seq_len, reserve_step, reuse_blocks_len, malloc_info.reuse_cache);
-            need_blocks = need.common_blocks + batch_size * need.extra_blocks;
+            need_blocks = static_cast<int64_t>(std::max(need.common_blocks, 0))
+                          + static_cast<int64_t>(std::max(batch_size, 0))
+                                * static_cast<int64_t>(std::max(need.extra_blocks, 0));
         }
         if (gid == failed_group && failed_need_blocks >= 0) {
             need_blocks = failed_need_blocks;
         }
 
-        const auto&     pool               = group_block_pools_[group_index];
-        const size_t    free_blocks        = pool->freeBlocksNum();
-        const size_t    group_reserve      = reserve_admission ? reserveBlocksForPool(group_index) : 0;
-        const long long required_available = need_blocks < 0 ? -1 : static_cast<long long>(need_blocks + group_reserve);
-        const long long shortfall =
-            required_available < 0 ? -1 : std::max(required_available - static_cast<long long>(free_blocks), 0LL);
+        const auto&   pool               = group_block_pools_[group_index];
+        const size_t  free_blocks        = pool->freeBlocksNum();
+        const size_t  group_reserve      = reserve_admission ? reserveBlocksForPool(group_index) : 0;
+        const int64_t required_available = need_blocks < 0 ?
+            -1 :
+            (static_cast<uint64_t>(group_reserve)
+                     > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - need_blocks) ?
+                 std::numeric_limits<int64_t>::max() :
+                 need_blocks + static_cast<int64_t>(group_reserve));
+        const int64_t shortfall = required_available < 0 ?
+            -1 :
+            (static_cast<uint64_t>(free_blocks) >= static_cast<uint64_t>(required_available) ?
+                 0 :
+                 required_available - static_cast<int64_t>(free_blocks));
 
         RTP_LLM_LOG_WARNING(
             "CoordinatorCacheManager malloc failure pool: error_code=602 request_id=%ld gid=%d pool_name=%s "
-            "group_type=%s tag=%s failed=%d need_blocks=%d need_slots=%d "
+            "group_type=%s tag=%s failed=%d need_blocks=%lld need_slots=%lld "
             "group_reserve_blocks=%zu required_available_blocks=%lld shortfall_blocks=%lld "
             "current_slots=%zu "
             "current_valid_blocks=%zu total_blocks=%zu free_blocks=%zu "
@@ -2309,11 +2379,11 @@ void CoordinatorCacheManager::logMallocFailure(const MallocInfo& malloc_info,
             cacheGroupTypeName(group_type),
             group.tag.c_str(),
             gid == failed_group,
-            need_blocks,
-            need_slots,
+            static_cast<long long>(need_blocks),
+            static_cast<long long>(need_slots),
             group_reserve,
-            required_available,
-            shortfall,
+            static_cast<long long>(required_available),
+            static_cast<long long>(shortfall),
             current_slots,
             current_valid_blocks,
             pool->totalBlocksNum(),

@@ -245,7 +245,7 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
                                    std::shared_ptr<StorageCompletionAdmission> admission = {}) {
     StorageRequest request;
     if (!decode_publication_enabled_ || !is_decode_role_ || parallelism_config_.tp_rank != 0
-        || completion_stopped_.load() || decodePublicationCircuitBroken() || resource.decodeCompletionSubmitted())
+        || completion_stopped_.load() || decodePublicationCircuitBroken())
         return request;
     if (Clock::now() >= deadline) return request;
     if (resource.batchSize() != 1 || computed_end == 0)
@@ -260,23 +260,20 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     const size_t actual_computed_end = computed_end;
     const auto endpoint = resource.decode_endpoint;
     const bool release_snapshot = endpoint && endpoint->release_snapshot;
-    if (!cache_config_.mtp_sub_configs.empty() || sp_config_.type != SP_TYPE_NONE) {
-        if (!endpoint || endpoint->end > computed_end) return request;
-        computed_end = endpoint->end;
-    }
-    std::unordered_map<std::string, BlockIndicesType> full_blocks;
     if (endpoint) {
-        for (const auto& [tag, latest] : endpoint->full_prefixes) {
-            if (!latest) {
-                RTP_LLM_LOG_WARNING("DTOP_GPU null retained FULL prefix tag=%s", tag.c_str());
-                return request;
-            }
-            full_blocks.emplace(tag, latest->blockIds());
-        }
+        if (endpoint->end > computed_end) return request;
+        computed_end = endpoint->end;
+    } else if (!cache_config_.mtp_sub_configs.empty() || sp_config_.type != SP_TYPE_NONE) {
+        return request;
     }
+    const size_t skip_keys = resource.decodePublicationSkipKeys(actual_computed_end, canonical_unit);
+    if (endpoint && endpoint->start_key != skip_keys) {
+        RTP_LLM_LOG_WARNING("DTOP_GPU endpoint start_key mismatch start=%zu expected=%zu",
+                            endpoint->start_key, skip_keys);
+        return request;
+    }
+    const size_t first_full_slot = skip_keys * target_physical_shards_;
     const auto& source_blocks = [&](const std::string& tag) -> const BlockIndicesType& {
-        const auto full = full_blocks.find(tag);
-        if (full != full_blocks.end()) return full->second;
         return endpoint ? endpoint->blocks.at(tag) : resource.blocks(0, tag);
     };
     const size_t completed_full = computed_end / base;
@@ -291,7 +288,7 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     size_t full_prefix = completed_full;
     for (const auto& entry : group_policy_->groups()) {
         const auto& group = topology_->group(entry.second.tag);
-        if (endpoint && !full_blocks.count(group.tag) && !endpoint->blocks.count(group.tag)) {
+        if (endpoint && !endpoint->blocks.count(group.tag)) {
             RTP_LLM_LOG_WARNING("DTOP_GPU missing retained group H=%zu tag=%s", endpoint->end, group.tag.c_str());
             return request;
         }
@@ -307,11 +304,10 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
             }
             unit *= factor;
         } else if (!endpoint) {
-            // Every lower ordinary candidate uses a subset of this FULL
-            // prefix. Check it once, not again after each STATE/SWA backoff.
+            // Only validate FULL slots covering response canonical keys >= skip_keys.
             const auto& blocks = source_blocks(entry.second.tag);
             const size_t limit = std::min(full_prefix, blocks.size());
-            size_t prefix = 0;
+            size_t prefix = std::min(first_full_slot, limit);
             while (prefix < limit && !isNullBlockIdx(blocks[prefix])) ++prefix;
             full_prefix = prefix;
         }
@@ -319,7 +315,7 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     CPSlotMapper mapper(0, target_physical_shards_, static_cast<int>(base));
     size_t       end = (endpoint ? computed_end : std::min(computed_end, full_prefix * base)) / unit * unit;
     if (endpoint && end != endpoint->end) return request;
-    for (; end > 0; end -= unit) {
+    for (; end > skip_keys * canonical_unit; end -= unit) {
         const size_t count = end / canonical_unit;
         bool         ready = true;
         for (const auto& entry : group_policy_->groups()) {
@@ -328,14 +324,14 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
             const auto& blocks = source_blocks(spec.tag);
             if (spec.is_full) {
                 if (!endpoint) continue; // Proved above for this and every smaller candidate.
-                for (size_t i = 0; i < end / base; ++i)
+                for (size_t i = first_full_slot; i < end / base; ++i)
                     if (i >= blocks.size() || isNullBlockIdx(blocks[i])) {
                         ready = false;
                         break;
                     }
             } else if (!release_snapshot) {
                 const size_t required = group.reuseBlockCount(count);
-                for (size_t key = count - std::min(count, required); key < count; ++key) {
+                for (size_t key = std::max(skip_keys, count - std::min(count, required)); key < count; ++key) {
                     const size_t tokens = (key + 1) * canonical_unit;
                     if (tokens % group.seqSizePerBlock()) {
                         ready = false;
@@ -354,26 +350,27 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
         if (ready) break;
         if (endpoint) return {}; // Never relabel one endpoint's STATE/SWA as a different H.
     }
-    if (end == 0) {
-        RTP_LLM_LOG_DEBUG("DTOP_GPU no_complete_checkpoint computed=%zu", computed_end);
+    if (end <= skip_keys * canonical_unit) {
+        if (end == 0) {
+            RTP_LLM_LOG_DEBUG("DTOP_GPU no_complete_checkpoint computed=%zu", computed_end);
+        } else {
+            RTP_LLM_LOG_DEBUG(
+                "DTOP_GPU no_new_checkpoint computed=%zu published=%zu prefill=%ld",
+                computed_end, end, resource.prefillComputedEnd().value_or(-1));
+        }
         return request;
     }
-    if (const auto& handoff = resource.prefillComputedEnd(); handoff && *handoff >= 0
-                                                              && static_cast<uint64_t>(*handoff) <= actual_computed_end
-                                                              && end <= static_cast<uint64_t>(*handoff)) {
-        // A partial D tail (or checkpoint backoff) did not add a complete
-        // checkpoint beyond P's explicit computed span. Skip optional work
-        // before copying keys, charging/holding pages or fencing the device.
-        // Legacy/unknown source metadata must retain the compatible path.
-        RTP_LLM_LOG_DEBUG(
-            "DTOP_GPU no_new_checkpoint computed=%zu published=%zu prefill=%ld", computed_end, end, *handoff);
-        return request;
-    }
-    // Keep the terminal snapshot's native page pins alive after EOS.
+    // Keep the terminal snapshot's native page pins alive until completion.
     request.source_owner = endpoint;
+    const size_t total_keys = end / canonical_unit;
+    const size_t publish_keys = total_keys - skip_keys;
     CacheKeysType complete_keys(source_keys.begin(), source_keys.begin() + end / base);
-    request.keys = std::make_shared<const CacheKeysType>(mapper.canonicalCacheKeys(complete_keys));
-    request.handles.resize(request.keys->size());
+    auto canonical_keys = mapper.canonicalCacheKeys(complete_keys);
+    RTP_LLM_CHECK_WITH_INFO(canonical_keys.size() == total_keys,
+                            "DTOP_GPU canonical key size mismatch: got=%zu expected=%zu",
+                            canonical_keys.size(), total_keys);
+    request.keys = std::make_shared<const CacheKeysType>(canonical_keys.begin() + skip_keys, canonical_keys.end());
+    request.handles.resize(publish_keys);
     request.decode_completion = true;
     auto peer_blocks = std::make_shared<DecodePeerBlocks>();
     request.decode_peer_blocks = peer_blocks;
@@ -385,9 +382,10 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     for (const auto& entry : group_policy_->groups()) {
         const auto& spec  = entry.second;
         const auto& group = topology_->group(spec.tag);
-        const size_t first = (spec.is_full || release_snapshot) ? 0 : request.keys->size()
-            - std::min(request.keys->size(), group.reuseBlockCount(request.keys->size()));
-        if (first == request.keys->size()) continue;
+        const size_t group_first = (spec.is_full || release_snapshot) ? 0
+            : total_keys - std::min(total_keys, group.reuseBlockCount(total_keys));
+        const size_t first = std::max(skip_keys, group_first);
+        if (first >= total_keys) continue;
         const auto& blocks = source_blocks(spec.tag);
         const auto& pool = pools_by_tag_.at(spec.tag);
         auto& charged = charged_blocks[pool.get()];
@@ -404,14 +402,15 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
             return true;
         };
         auto* projected = spec.is_full ? &(*peer_blocks)[spec.tag] : nullptr;
-        if (projected) projected->resize(request.keys->size());
-        for (size_t key = first; key < request.keys->size(); ++key) {
+        if (projected) projected->resize(publish_keys);
+        for (size_t key = first; key < total_keys; ++key) {
+            const size_t out_key = key - skip_keys;
             BlockIdxType block;
             if (spec.is_full) {
                 for (int peer = 0; peer < target_prefill_tp_; ++peer)
-                    projected->at(key).push_back(
+                    projected->at(out_key).push_back(
                         blocks.at(target_physical_shards_ * key + (target_physical_shards_ > 1 ? peer : 0)));
-                block = projected->at(key).front();
+                block = projected->at(out_key).front();
             } else {
                 const size_t tokens = (key + 1) * canonical_unit;
                 const size_t span = group.seqSizePerBlock();
@@ -420,7 +419,7 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
                 if (release_snapshot && isNullBlockIdx(block)) continue;
             }
             if (spec.is_full && target_physical_shards_ > 1) {
-                for (auto peer : projected->at(key)) {
+                for (auto peer : projected->at(out_key)) {
                     if (!charge(peer)) return {};
                 }
             } else {
@@ -428,7 +427,7 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
             }
             // Same resolved-group append as P, without tree insertion or a
             // dense temporary GroupSetResource/tier-metadata matrix.
-            BlockTreeStorer::appendDeviceGroup(request.handles[key], &spec.tag, &block, 1);
+            BlockTreeStorer::appendDeviceGroup(request.handles[out_key], &spec.tag, &block, 1);
         }
     }
     // Production callers have already host-waited the writer: normal dispatch

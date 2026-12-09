@@ -3890,8 +3890,7 @@ std::shared_ptr<StorageCompletionAdmission> KVCMStorageBackend::reserveDecodePub
 
 bool KVCMStorageBackend::canStartDecodePublication(const BatchKVCacheResource& resource) const {
     return remoteCacheEnabled() && !impl_->decodePublicationCircuitBroken()
-           && Clock::now() < resource.decodePublicationDeadline(operationTimeout())
-           && resource.mayAttemptDecodePublication();
+           && Clock::now() < resource.decodePublicationDeadline(operationTimeout());
 }
 
 StorageWriteTask KVCMStorageBackend::prepareCompletedDecodeWrite(
@@ -3913,40 +3912,38 @@ bool KVCMStorageBackend::enqueueCompletedDecode(const BatchKVCacheResource& reso
         [this, prepare_source = std::move(prepare_source), computed_end, deadline] {
             const auto source = prepare_source();
             if (!source) return StorageWriteTask{};
-            return prepareCompletedDecodeWrite(*source, computed_end, deadline, source->dspark_release_admission);
+            return prepareCompletedDecodeWrite(*source, computed_end, deadline, source->decode_release_admission);
         },
         deadline);
 }
 
-bool KVCMStorageBackend::captureCompletedDecode(const BatchKVCacheResource& resource, size_t end, bool finished) {
+bool KVCMStorageBackend::captureCompletedDecodeForTest(const BatchKVCacheResource& resource, size_t end, bool finished) {
     // A progress callback is intentionally a no-op: no GPU query, pin or copy.
     if (!finished)
         return true;
-    if (!remoteCacheEnabled() || impl_->decodePublicationCircuitBroken()) {
+    if (!canStartDecodePublication(resource)) {
         onRemoteCacheSkipped("write");
         return true;
     }
     try {
-        if (!resource.beginDecodePublication()) return true;
-        block_tree_cache_detail::ScopeRollback end_preparing([&resource] { resource.endDecodePublication(); });
         const auto deadline = resource.decodePublicationDeadline(operationTimeout());
         bool admitted = false;
-        if (resource.dspark_decode_publication_unit) {
-            if (resource.dspark_release_provenance_lost || !resource.decode_endpoint
+        if (resource.decode_publication_unit) {
+            if (resource.decode_release_provenance_lost || !resource.decode_endpoint
                 || resource.batchSize() != 1) {
                 return true;
             }
-            // Reserve the FULL prefix and verified STATE/SWA pages before
+            // Reserve the FULL response and verified STATE/SWA pages before
             // handing their pins to the storage queue.
             const auto bytes = resource.decode_endpoint->retained_page_bytes;
-            auto admission = resource.dspark_release_admission ? resource.dspark_release_admission
+            auto admission = resource.decode_release_admission ? resource.decode_release_admission
                                                               : reserveDecodePublication(bytes);
             if (!admission) {
                 RTP_LLM_LOG_WARNING("DTOP_GPU admission=rejected retained_bytes=%zu",
                                     bytes);
                 return true;
             }
-            // The existing writer fence ran before EOS. Pass the retained
+            // The existing writer fence ran before query release. Pass the retained
             // allocation owners and finalized keys, with no live stream/table
             // reference, so release can run as soon as we enqueue.
             auto snapshot = std::make_shared<BatchKVCacheResource>();
@@ -3955,7 +3952,8 @@ bool KVCMStorageBackend::captureCompletedDecode(const BatchKVCacheResource& reso
             if (!snapshot->decode_publication_keys) {
                 snapshot->decode_publication_keys = std::make_shared<const CacheKeysType>(resource.cacheKeys(0));
             }
-            snapshot->decode_endpoint = resource.decode_endpoint;
+            snapshot->decode_start            = resource.decode_start;
+            snapshot->decode_endpoint         = resource.decode_endpoint;
             if (const auto handoff = resource.prefillComputedEnd()) snapshot->recordPrefillComputedEnd(*handoff);
             admitted = enqueuePlannedWrite(
                 [this, snapshot = std::move(snapshot), admission = std::move(admission), end, deadline] {
@@ -3967,7 +3965,6 @@ bool KVCMStorageBackend::captureCompletedDecode(const BatchKVCacheResource& reso
             if (!task) return true;
             admitted = write(std::move(task));
         }
-        if (admitted) resource.decodeCompletionSubmitted() = true; // Before fallible logging after admission.
         RTP_LLM_LOG_DEBUG("DTOP_GPU EOS_queued=%d computed_end=%zu", static_cast<int>(admitted), end);
     } catch (const std::exception& error) {
         RTP_LLM_LOG_ERROR("DTOP_GPU EOS admission failed; no publication claimed: %s", error.what());

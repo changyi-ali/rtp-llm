@@ -40,15 +40,25 @@ struct KVCacheTokenCapacity {
 class CoordinatorCacheManager: public std::enable_shared_from_this<CoordinatorCacheManager> {
 public:
     CoordinatorCacheManager(const CacheConfig&                 config,
-                            AllocationType                     allocation_type     = AllocationType::DEVICE,
-                            const kmonitor::MetricsReporterPtr metrics_reporter    = nullptr,
-                            int64_t                            reserve_block_ratio = 0,
-                            RoleType                           role_type           = RoleType::PDFUSION):
+                            AllocationType                     allocation_type         = AllocationType::DEVICE,
+                            const kmonitor::MetricsReporterPtr metrics_reporter        = nullptr,
+                            int64_t                            reserve_block_ratio     = 0,
+                            RoleType                           role_type               = RoleType::PDFUSION,
+                            int                                swa_max_mtp_advance     = 0,
+                            int64_t                            decode_publication_unit = 0):
         config_(config),
         allocation_type_(allocation_type),
         metrics_reporter_(metrics_reporter),
         reserve_block_ratio_(reserve_block_ratio),
-        role_type_(role_type) {}
+        role_type_(role_type),
+        swa_max_mtp_advance_(swa_max_mtp_advance),
+        swa_decode_publication_unit_(decode_publication_unit) {
+        RTP_LLM_CHECK_WITH_INFO(
+            swa_max_mtp_advance >= 0, "SWA max_mtp_advance must be non-negative: %d", swa_max_mtp_advance);
+        RTP_LLM_CHECK_WITH_INFO(decode_publication_unit >= 0,
+                                "SWA decode_publication_unit must be non-negative: %ld",
+                                decode_publication_unit);
+    }
 
     virtual ~CoordinatorCacheManager();
 
@@ -108,7 +118,6 @@ public:
     }
 
     void attachBlockTreeCache(BlockTreeCachePtr block_tree_cache);
-    bool captureCompletedDecode(const BatchKVCacheResource&, size_t, bool = true) const;
     std::shared_ptr<StorageCompletionAdmission> reserveDecodePublication(size_t bytes) const;
     bool canStartDecodePublication(const BatchKVCacheResource& resource) const;
 
@@ -289,6 +298,8 @@ protected:
     size_t                                 reserveBlocksForPool(size_t group_id) const;
     std::vector<DeviceBlockPoolPtr>        group_block_pools_;
     RoleType                               role_type_{RoleType::PDFUSION};
+    int                                    swa_max_mtp_advance_{0};
+    int64_t                                swa_decode_publication_unit_{0};
     bool                                   skip_remote_reused_write_{false};
     // Drain pending copies before releasing the cache groups and pools.
     std::unique_ptr<GpuBlockCopy> gpu_block_copy_;

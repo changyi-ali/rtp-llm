@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
+#include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -82,9 +83,13 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     dispatch_runner_(cuda_graph::graphGetStreamFromPool(true)) {
     has_engram_         = !params.model_config_.attn_config.v41_kv_source_layer_ids.empty();
     enable_detail_log_  = params.profiling_debug_logging_config.enable_detail_log;
-    tp_rank_            = params.parallelism_config.tp_rank;
-    parallelism_config_ = params.parallelism_config;
-    role_type_          = params.pd_sep_config.role_type;
+    tp_rank_                            = params.parallelism_config.tp_rank;
+    parallelism_config_                 = params.parallelism_config;
+    role_type_                          = params.pd_sep_config.role_type;
+    model_config_                       = params.model_config_;
+    runtime_config_                     = params.runtime_config;
+    fake_resource_context_.cache_manager = cache_manager_;
+    fake_resource_context_.role_type    = role_type_;
     RTP_LLM_LOG_INFO("enable_detail_log_ = %d, tp_rank_ = %d", enable_detail_log_, tp_rank_);
     if (params.profiling_debug_logging_config.enable_model_inputs_log) {
         model_inputs_logger_ =
@@ -206,48 +211,105 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
 }
 
 absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& scheduled_streams, int64_t schedule_time_us) {
-    const bool publication_frame = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE && !warm_up_ && !is_propose_;
+    const bool protect_execution = !warm_up_ && !is_propose_;
+    const bool publish_decode =
+        protect_execution && remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE && tp_rank_ == 0;
+    const size_t decode_publication_unit =
+        (publish_decode && cache_manager_) ? cache_manager_->decodePublicationUnit(/*allow_linear=*/true) : 0;
     struct SubmissionFrame {
-        std::vector<GenerateStreamPtr> streams;
-        bool handed_off{false};
+        std::vector<GenerateStreamPtr>   streams;
+        bool                             handed_off{false};
+        bool                             fake_only{false};
+        bool                             local_work_submitted{false};
         std::shared_ptr<SubmissionFrame> unknown;
     };
-    auto frame = publication_frame ? std::make_shared<SubmissionFrame>() : nullptr;
+    auto frame = protect_execution ? std::make_shared<SubmissionFrame>() : nullptr;
     if (frame) frame->streams.reserve(scheduled_streams.size());
     auto close_frame = frame ? std::shared_ptr<void>(nullptr, [frame](void*) {
-        if (!frame->handed_off && !frame->streams.empty()) {
+        if (!frame->handed_off && (!frame->streams.empty() || frame->local_work_submitted)) {
             try { cudaSyncAndCheck(); }
             catch (...) {
+                if (frame->streams.empty()) {
+                    try {
+                        RTP_LLM_LOG_ERROR("NormalExecutor GPU writer drain failed on rank without stream ownership");
+                    } catch (...) {}
+                }
                 for (const auto& stream : frame->streams) {
-                    try { stream->retainUnknownDecodePublication(stream); }
+                    try { stream->retainUnknownGpuUse(stream); }
                     catch (...) {
                         frame->unknown = frame; // Protection installation failed; keep this admission alive.
                         continue;
                     }
+                    if (frame->fake_only) continue;
                     // KV pages have native custody; non-pool tensors retain
                     // their stream owner. Retire only this frame's admission.
-                    try { stream->endDecodePublicationSubmission(); }
+                    try { stream->endExecutionStep(); }
                     catch (...) {} // A release failure is not a new writer obligation.
                 }
                 return;
             }
         }
+        if (frame->fake_only) return;
         for (const auto& stream : frame->streams) {
-            try { stream->endDecodePublicationSubmission(); }
+            try { stream->endExecutionStep(); }
             catch (...) {
                 // Writer work is drained or owned by bookkeeping already.
                 // A release failure is not a new UNKNOWN writer obligation.
-                try { RTP_LLM_LOG_ERROR("Decode submission cleanup failed after writer handoff/drain"); }
+                try { RTP_LLM_LOG_ERROR("Execution step cleanup failed after writer handoff/drain"); }
                 catch (...) {}
             }
         }
     }) : std::shared_ptr<void>{};
-    std::list<GenerateStreamPtr> publication_streams;
-    const auto& streams = publication_frame ? publication_streams : scheduled_streams;
-    if (frame) for (const auto& stream : scheduled_streams) {
-        if (stream->beginDecodePublicationSubmission()) {
-            frame->streams.push_back(stream); // Capacity prepared before acquiring the submission gate.
-            publication_streams.push_back(stream);
+    std::list<GenerateStreamPtr> active_streams;
+    const auto& streams = protect_execution ? active_streams : scheduled_streams;
+    if (frame) {
+        for (const auto& stream : scheduled_streams) {
+            const size_t unit = stream->isContextStream() ? 0 : decode_publication_unit;
+            if (stream->beginExecutionStep(unit)) {
+                frame->streams.push_back(stream); // Capacity prepared before acquiring the execution-step gate.
+                active_streams.push_back(stream);
+            }
+        }
+        if (active_streams.empty() && !scheduled_streams.empty() && parallelism_config_.dp_size > 1 && tp_rank_ == 0) {
+            RTP_LLM_LOG_WARNING("NormalExecutor::process substituted fake stream after scheduled streams lost execution eligibility");
+            auto fake_input                             = std::make_shared<GenerateInput>();
+            fake_input->input_ids                       = torch::zeros({1}, torch::kInt32);
+            fake_input->generate_config                 = std::make_shared<GenerateConfig>();
+            fake_input->generate_config->max_new_tokens = 1;
+            fake_input->generate_config->top_k          = 1;
+            fake_input->begin_time_us                   = autil::TimeUtility::currentTimeInMicroSeconds();
+            fake_input->fake_query                      = true;
+            auto fake_stream                            = std::make_shared<NormalGenerateStream>(
+                fake_input, model_config_, runtime_config_, fake_resource_context_, nullptr, 1);
+            fake_stream->setIsFakeStream(true);
+            fake_stream->setMetricsReporter(nullptr);
+            fake_stream->fakeInitKVBlock();
+            if (role_type_ == RoleType::PDFUSION || role_type_ == RoleType::DECODE) {
+                auto             new_tokens = torch::zeros({1, 1}, torch::kInt32);
+                StreamUpdateInfo update_info{new_tokens,
+                                             1,
+                                             torch::Tensor(),
+                                             torch::Tensor(),
+                                             torch::Tensor(),
+                                             torch::Tensor(),
+                                             torch::Tensor(),
+                                             torch::Tensor(),
+                                             torch::Tensor(),
+                                             torch::Tensor(),
+                                             false};
+                fake_stream->update(update_info);
+                const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+                fake_stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+                    .epoch                 = 0,
+                    .last_sample_token_gpu = torch::zeros({1}, cuda_i32),
+                    .next_seq_len_gpu      = torch::full({1}, static_cast<int64_t>(fake_stream->seqLength()), cuda_i32),
+                    .last_real_seq_len     = fake_stream->seqLength(),
+                    .next_real_seq_len     = fake_stream->seqLength(),
+                });
+            }
+            active_streams.push_back(fake_stream);
+            frame->fake_only = true;
+            frame->streams.assign(active_streams.begin(), active_streams.end());
         }
     }
     const int64_t process_start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
@@ -306,6 +368,7 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
 
         tpSyncModelInputs(model_input, parallelism_config_);
         if (model_input.skip_run) {
+            if (frame) frame->handed_off = true;
             return absl::OkStatus();
         }
 
@@ -333,6 +396,9 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
         if (model_input.kv_cache_update_mapping.defined() && model_input.kv_cache_update_mapping.numel() > 0) {
             RTP_LLM_PROFILE_SCOPE("executor.kv_cache_update");
             RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(cache_manager_), "cache update mapping requires a cache manager");
+            if (frame) {
+                frame->local_work_submitted = true;
+            }
             cache_manager_->blockBatchCopyForForward(model_input.kv_cache_update_mapping,
                                                      model_input.kv_cache_group_tags);
         }
@@ -362,6 +428,9 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
                 }
             }
         }
+        if (frame) {
+            frame->local_work_submitted = true;
+        }
         model_output                        = std::move(model_->forward(model_input));
         executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
@@ -373,6 +442,7 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
     if (auto capture_error = model_->takeDeferredHiddenStateCaptureError(); capture_error.has_value()) {
         cudaSyncAndCheck();
         model_->releaseBuffers();
+        if (frame) frame->handed_off = true;
         for (const auto& stream : streams) {
             stream->reportError(ErrorCode::EXECUTION_EXCEPTION, *capture_error);
         }
@@ -385,6 +455,7 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
     if (tp_rank_ > 0 || warm_up_ || streams.size() == 0) {
         cudaSyncAndCheck();
         model_->releaseBuffers();
+        if (frame) frame->handed_off = true;
         if (profile_step_finish_) {
             profile_step_finish_();
         }
@@ -461,7 +532,7 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
             result = batch_stream_processor_->dispatchPrefillOnly(
                 stream_groups, model_output.generation_prefill_cuda_graph_status);
         } else {
-            MergedOutput merge_outputs{std::move(model_output), std::move(sampler_output), publication_frame};
+            MergedOutput merge_outputs{std::move(model_output), std::move(sampler_output), protect_execution};
             if (useDeviceInput()) {
                 publishNormalDeviceState(stream_groups, merge_outputs.sampler_output);
             }
@@ -814,9 +885,8 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
     struct BookkeepingHold {
         std::list<GenerateStreamPtr> streams;
         std::shared_ptr<torch::Event> initial;
-        std::optional<torch::Event> final_event;
         std::optional<torch::Stream> worker_stream;
-        bool counted{false}, protect{false};
+        bool counted{false}, protect{false}, writer_wait_succeeded{false};
         std::atomic<bool> entered{false}, writer_dependency_ready{false}, retired{false};
         ~BookkeepingHold() { finish(); }
         void finish() {
@@ -825,33 +895,35 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
             try {
                 if (!entered.load()) {
                     if (initial) initial->synchronize(); else safe = false;
-                } else if (protect) {
+                } else if (protect && !writer_wait_succeeded) {
                     safe = writer_dependency_ready.load();
                     if (safe) {
-                        final_event->record(*worker_stream);
-                        final_event->synchronize(); // Includes bookkeeping GPU copies, not just the model writer.
+                        auto final_event = cuda_graph::makeGraphEvent();
+                        final_event.record(*worker_stream);
+                        final_event.synchronize(); // Drains worker GPU work on failure/early exit.
                     }
                 }
             } catch (...) { safe = false; }
             for (const auto& stream : streams) {
                 if (!safe) {
-                    try { stream->retainUnknownDecodePublication(stream); }
+                    try { stream->retainUnknownGpuUse(stream); }
                     catch (...) {} // The UNKNOWN self-hold is installed before fallible notification.
                 }
-                stream->decPendingAsyncBookkeepingAndMaybeRelease();
+                try { stream->decPendingAsyncBookkeepingAndMaybeRelease(); }
+                catch (...) {
+                    try {
+                        RTP_LLM_LOG_ERROR("NormalExecutor deferred stream release failed in BookkeepingHold::finish");
+                    } catch (...) {}
+                }
             }
         }
     };
     auto retirement = std::make_shared<BookkeepingHold>();
     retirement->streams = std::move(streams_for_inc);
     retirement->initial = sampler_event;
-    retirement->protect = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE;
+    retirement->protect = (sampler_event != nullptr);
     if (retirement->protect) {
-        // process records this after the model writer and sampling. Without
-        // that dependency, synchronizing only the worker cannot publish safely.
-        RTP_LLM_CHECK_WITH_INFO(sampler_event != nullptr, "Decode publication requires the sampler writer event");
         retirement->worker_stream = dispatch_runner_.stream();
-        retirement->final_event.emplace(cuda_graph::makeGraphEvent());
     }
     for (const auto& stream : retirement->streams) stream->incPendingAsyncBookkeeping();
     retirement->counted = true;
@@ -870,14 +942,14 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
         if (sampler_event) {
             if (retirement->protect) {
                 // Output staging host-waits this dependency before updating any
-                // stream, including CPU-only outputs. Final retirement still
-                // waits bookkeeping's last GPU use on success or exception.
+                // stream, including CPU-only outputs. Failure before that wait
+                // falls back to final_event in BookkeepingHold::finish().
                 try {
                     sampler_event->block(cuda_graph::graphGetCurrentStream());
                     retirement->writer_dependency_ready.store(true);
                 }
                 catch (...) {
-                    for (const auto& stream : worker_streams) stream->retainUnknownDecodePublication(stream);
+                    for (const auto& stream : worker_streams) stream->retainUnknownGpuUse(stream);
                     throw;
                 }
             } else sampler_event->block(cuda_graph::graphGetCurrentStream());
@@ -886,10 +958,11 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
         auto status =
             processor->dispatch(stream_groups_copy,
                                 {std::move(model_output_copy), std::move(sampler_output_copy), retirement->protect});
+        retirement->writer_wait_succeeded = retirement->protect && status.ok();
         if (!status.ok()) {
             RTP_LLM_LOG_ERROR("[normal-stream-async] dispatch (worker) failed: %s", status.ToString().c_str());
         }
-        // Finish drains the worker's last GPU use before returning its pending claim.
+        // Finish drains the worker's last GPU use before returning its pending claim if wait failed.
     });
 
     // Kineto requires profiler enable/disable on the same thread. Keep finish

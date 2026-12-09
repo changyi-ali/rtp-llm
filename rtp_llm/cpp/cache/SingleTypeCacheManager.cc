@@ -151,7 +151,9 @@ void SingleTypeCacheManager::reference(const BlockIndicesType& block_indices, De
     }
 }
 
-void SingleTypeCacheManager::unreference(const BlockIndicesType& block_indices, DeviceBlockRefType ref_type) {
+void SingleTypeCacheManager::unreference(const BlockIndicesType& block_indices,
+                                         DeviceBlockRefType      ref_type,
+                                         bool*                   committed) {
     BlockIndicesType valid_blocks;
     valid_blocks.reserve(block_indices.size());
     for (const BlockIdxType block : block_indices) {
@@ -160,7 +162,9 @@ void SingleTypeCacheManager::unreference(const BlockIndicesType& block_indices, 
         }
     }
     if (!valid_blocks.empty()) {
-        block_pool_->decRef(valid_blocks, ref_type);
+        block_pool_->decRef(valid_blocks, ref_type, committed);
+    } else if (committed) {
+        *committed = true;
     }
 }
 

@@ -208,8 +208,6 @@ public:
         return GenerationPrefillCudaGraphStatus::NOT_REQUESTED;
     }
     void update(const StreamUpdateInfo& update_info);
-    std::shared_ptr<const DecodeEndpoint> latestDecodePublicationEndpoint() const;
-    void setDecodePublicationCandidates(BatchKVCacheResource::DecodeEndpoints candidates);
     void specUpdate(const StreamSpecUpdateInfo& update_info);
     bool updateKvCacheBlocks(const torch::Tensor& src_batch_indices);
 
@@ -364,8 +362,8 @@ public:
         if (event == StreamEvents::GenerateDone && !generation_done_) {
             generation_done_         = true;
             generation_done_time_us_ = autil::TimeUtility::currentTimeInMicroSeconds();
-            if (remoteCacheDecodePublicationEnabled() && resourceContext().role_type == RoleType::DECODE
-                && stream_cache_resource_ && stream_cache_resource_->reuseCache() && !hasErrorWithoutLock()) {
+            if (stream_cache_resource_ && !stream_cache_resource_->isResourceReleased() && !isFakeStream()
+                && kvCache().decode_publication_unit) {
                 kvCache().recordDecodePublicationEos();
             }
         }
@@ -674,20 +672,20 @@ public:
         return sp_output_buffer_;
     }
 
-    // Count worker claims on this stream's KV resource.
-    // releaseResource waits for zero so worker-side update/specUpdate cannot
-    // write into blocks already returned to the pool.
-    bool mayCrossDecodePublicationBoundary(size_t unit, size_t advance) const;
+    // Count worker claims and active GPU execution steps on this stream's KV resource.
+    // releaseResource waits for zero so GPU kernels or async bookkeeping cannot
+    // access blocks already returned to the pool.
     bool isActiveFakeDecodeStream() const;
-    bool beginDecodePublicationSubmission(size_t dspark_publication_unit = 0);
-    void endDecodePublicationSubmission();
-    void retainUnknownDecodePublication(const std::shared_ptr<GenerateStream>& owner);
+    bool beginExecutionStep(size_t decode_publication_unit = 0);
+    void endExecutionStep();
+    void retainUnknownGpuUse(const std::shared_ptr<GenerateStream>& owner);
     void incPendingAsyncBookkeeping();
     bool tryHoldPrefillResources();
     void decPendingAsyncBookkeepingAndMaybeRelease();
     bool hasPendingAsyncBookkeeping() const;
     void waitPendingAsyncBookkeeping();
     void markDeferredRelease();
+    bool tryDeferReleaseWithoutLock();
     bool isDeferredReleasePending() const;
 
     // Per-stream CUDA state used to prepare the next MTP decode step while host
@@ -988,7 +986,7 @@ protected:
     void         reportTimeoutWithoutLock(int64_t running_time_ms, int64_t timeout_ms);
     bool         hasEventWithoutLock(StreamEvents::EventType event) const;
     bool         hasErrorWithoutLock() const;
-    bool         canBeginDecodePublicationWithoutLock() const;
+    bool         canBeginExecutionStepWithoutLock() const;
     ErrorInfo    statusInfoWithoutLock() const;
     bool         consumerFinishedWithoutLock() const;
     virtual bool consumerReadyWithoutLock() const;
@@ -1120,20 +1118,33 @@ protected:
     // Separate lock/cv avoids deadlocking releaseResource with worker updates
     // that need mutex_. Shared ownership preserves the coordinator across
     // GenerateStream copies captured by async workers.
-    // Unpooled writer tensors only; ordinary KV refs retire into native FROZEN custody.
-    std::shared_ptr<GenerateStream> unknown_decode_publication_;
-    bool unknown_decode_kv_frozen_{false}; // Release ordinary refs only after native custody was installed.
     void tryReleaseResourceAfterBookkeeping();
     struct AsyncBookkeepingCoordinator {
         // Copies already share the stream mutex/resources and this coordinator.
-        // Keep submission claims shared too; a raw atomic member deletes the copy constructor.
-        std::atomic<size_t>     submissions{0};
-        std::atomic<int>        count{0};
-        std::atomic<bool>       defer_release{false};
-        std::mutex              mu;
-        std::condition_variable cv;
+        // Keep execution-step claims separate from `count` so waitPendingAsyncBookkeeping()
+        // (called inside an executor step) can join prior bookkeeping workers without deadlocking.
+        std::atomic<size_t>             active_exec_steps{0};
+        std::atomic<int>                count{0};
+        std::atomic<bool>               defer_release{false};
+        // Unpooled writer tensors only; ordinary KV refs retire into native FROZEN custody.
+        // Shared across GenerateStream copies so no copy can release shared KV resources past an UNKNOWN writer.
+        bool                            unknown_gpu_use{false};
+        bool                            unknown_gpu_kv_frozen{false};
+        std::mutex                      mu;
+        std::condition_variable         cv;
     };
     std::shared_ptr<AsyncBookkeepingCoordinator> async_bookkeeping_ = std::make_shared<AsyncBookkeepingCoordinator>();
+    // Per-instance self-hold installed without heap allocation when async cleanup is unproven.
+    // Never copied onto another GenerateStream copy, so each holder retains itself independently.
+    struct UnknownGpuSelfHold {
+        std::shared_ptr<GenerateStream> owner;
+        UnknownGpuSelfHold() = default;
+        UnknownGpuSelfHold(const UnknownGpuSelfHold&) noexcept {}
+        UnknownGpuSelfHold& operator=(const UnknownGpuSelfHold&) noexcept { return *this; }
+        UnknownGpuSelfHold(UnknownGpuSelfHold&&) noexcept {}
+        UnknownGpuSelfHold& operator=(UnknownGpuSelfHold&&) noexcept { return *this; }
+    };
+    UnknownGpuSelfHold unknown_gpu_self_hold_;
 
     // Stream-async device-resident state for the next decode step's prepare.
     // These structs stay default-constructed (epoch=0, undefined tensors) until

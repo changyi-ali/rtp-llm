@@ -95,6 +95,11 @@ bool deviceInputEnabled() {
     return env != nullptr && std::strcmp(env, "1") == 0;
 }
 
+bool streamAsyncEnabled() {
+    const char* env = std::getenv("RTP_LLM_STREAM_ASYNC");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
 #if USING_CUDA
 size_t positiveDelta(size_t larger, size_t smaller) {
     return larger > smaller ? larger - smaller : 0;
@@ -700,6 +705,16 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
         config, model_config_, runtime_config, kv_cache_config, parallelism_config, warm_up_result, sp_config);
     const auto confirmed_block_num = CacheConfigCreator::synchronizeBlockNum(local_block_num, parallelism_config);
     config.finalizeBlockNums(confirmed_block_num, runtime_config);
+    const bool has_linear_group =
+        config.groupNums() > 0
+        && std::any_of(config.topology().groups().begin(),
+                       config.topology().groups().end(),
+                       [](const GroupBase& group) { return group.policy.group_type == CacheGroupType::LINEAR; });
+    const bool enable_swa_async_mtp_reservation =
+        draft_model_config != nullptr && sp_config.type != SP_TYPE_NONE && streamAsyncEnabled()
+        && deviceInputEnabled()
+        && MtpExecutor::v41AsyncCacheReservationAllowed(
+            model_config_.model_type, pd_sep_config.role_type, parallelism_config.tp_size, has_linear_group);
     auto cache_manager = make_shared<KVCacheManager>(config,
                                                      false,
                                                      metrics_reporter_,
@@ -709,7 +724,8 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                      draft_model_config ? sp_config : SpeculativeExecutionConfig{},
                                                      pd_sep_config,
                                                      cache_store_config,
-                                                     use_device_malloc_block_pool);
+                                                     use_device_malloc_block_pool,
+                                                     enable_swa_async_mtp_reservation);
     initializeAndPublishCacheManager(resource_context_,
                                      kv_cache_group_num_,
                                      pd_sep_config.role_type,
@@ -999,6 +1015,17 @@ absl::Status NormalEngine::step() try {
     // Keep throughput intervals disjoint: background preparation may start during the preceding batch.
     int64_t                 tps_schedule_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
     list<GenerateStreamPtr> streams;
+    std::vector<GenerateStreamPtr> step_claimed_streams;
+    auto release_step_claims = std::shared_ptr<void>(nullptr, [&step_claimed_streams](void*) {
+        for (const auto& stream : step_claimed_streams) {
+            if (!stream) {
+                continue;
+            }
+            try {
+                stream->endExecutionStep();
+            } catch (...) {}
+        }
+    });
     std::optional<FIFOScheduler::QueuedPrefillBatch> prefill_batch;
     if (parallelism_config.tp_rank == 0 && !ffn_disaggregate_config.is_ffn_service()) {
         {
@@ -1021,6 +1048,25 @@ absl::Status NormalEngine::step() try {
                 }
             } else {
                 CHECK_AND_ASSIGN(streams, scheduler_->schedule());
+            }
+        }
+        // Acquire outer execution claims before mayAddFakeStream() inspects
+        // streams so a concurrent cancellation cannot cause a phase divergence
+        // when the inner executor filters inactive streams.
+        if (!streams.empty()) {
+            step_claimed_streams.reserve(streams.size());
+            for (auto it = streams.begin(); it != streams.end();) {
+                if (*it && (*it)->beginExecutionStep(/*decode_publication_unit=*/0)) {
+                    step_claimed_streams.push_back(*it);
+                    ++it;
+                } else {
+                    it = streams.erase(it);
+                }
+            }
+            if (prefill_batch && streams.empty()) {
+                previous_execution_release_us_ =
+                    prefill_pipeline_scheduler_->completeQueuedPrefill(std::move(*prefill_batch));
+                prefill_batch.reset();
             }
         }
         if (parallelism_config.dp_size > 1) {

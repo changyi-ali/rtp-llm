@@ -249,18 +249,17 @@ absl::Status GenerateStream::incrKVBlock() {
 void GenerateStream::releaseResource() {
     RTP_LLM_PROFILE_FUNCTION();
     // Join ordinary worker/Prefill leases, but never wait for the next worker
-    // while its Decode submission frame may still be joining this runner.
+    // while an active GPU execution frame may still be joining a worker runner.
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(async_bookkeeping_->mu);
             async_bookkeeping_->cv.wait(lock, [this] {
                 return async_bookkeeping_->count.load(std::memory_order_acquire) == 0
-                    || async_bookkeeping_->submissions.load(std::memory_order_acquire) > 0;
+                    || async_bookkeeping_->active_exec_steps.load(std::memory_order_acquire) > 0;
             });
         }
         std::lock_guard<std::mutex> lock(*mutex_);
-        if (async_bookkeeping_->submissions || (unknown_decode_publication_ && !unknown_decode_kv_frozen_)) {
-            markDeferredRelease();
+        if (tryDeferReleaseWithoutLock()) {
             return;
         }
         // Preserve upstream's lease recheck under tryHoldPrefillResources' lock.
@@ -274,16 +273,24 @@ void GenerateStream::releaseResource() {
 }
 
 bool GenerateStream::hasOutstandingResourceUseWithoutLock() const {
-    return hasPendingAsyncBookkeeping() || async_bookkeeping_->submissions
-        || (unknown_decode_publication_ && !unknown_decode_kv_frozen_);
+    return hasPendingAsyncBookkeeping() || async_bookkeeping_->active_exec_steps
+        || (async_bookkeeping_->unknown_gpu_use && !async_bookkeeping_->unknown_gpu_kv_frozen);
+}
+
+bool GenerateStream::tryDeferReleaseWithoutLock() {
+    std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
+    if (hasOutstandingResourceUseWithoutLock()) {
+        async_bookkeeping_->defer_release.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
 }
 
 void GenerateStream::tryReleaseResourceAfterBookkeeping() {
     // A worker must never wait for another task queued on its own runner.
-    // Recheck under the submission gate so a newly admitted frame cannot race release.
+    // Recheck under the execution-step gate so a newly admitted frame cannot race release.
     std::lock_guard<std::mutex> lock(*mutex_);
-    if (hasOutstandingResourceUseWithoutLock()) {
-        markDeferredRelease();
+    if (tryDeferReleaseWithoutLock()) {
         return;
     }
     if (!stream_cache_resource_->isResourceReleased()) {
@@ -291,36 +298,37 @@ void GenerateStream::tryReleaseResourceAfterBookkeeping() {
     }
 }
 
-bool GenerateStream::mayCrossDecodePublicationBoundary(size_t unit, size_t advance) const {
-    std::lock_guard<std::mutex> lock(*mutex_);
-    if (!unit || seqLength() <= 0 || hasErrorWithoutLock() || isFinished()) return false;
-    const auto state = getMtpAsyncDeviceState();
-    const size_t before = std::max(0, seqLength() - 1);
-    const size_t upper = std::max(seqLength(), state.next_seq_len_upper_bound) + advance - 1;
-    return before / unit != upper / unit;
-}
-
-bool GenerateStream::canBeginDecodePublicationWithoutLock() const {
+bool GenerateStream::canBeginExecutionStepWithoutLock() const {
+    std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
     return stream_cache_resource_ && !stream_cache_resource_->isResourceReleased() && !isFinished()
-           && !hasErrorWithoutLock() && !unknown_decode_publication_;
+           && !hasErrorWithoutLock() && !async_bookkeeping_->unknown_gpu_use;
 }
 
 bool GenerateStream::isActiveFakeDecodeStream() const {
     // The engine creates idle streams for a single step. They have no scheduler or RPC owner.
-    return isFakeStream() && canBeginDecodePublicationWithoutLock();
+    std::lock_guard<std::mutex> lock(*mutex_);
+    return isFakeStream() && canBeginExecutionStepWithoutLock();
 }
 
-bool GenerateStream::beginDecodePublicationSubmission(size_t dspark_publication_unit) {
+bool GenerateStream::beginExecutionStep(size_t decode_publication_unit) {
     std::lock_guard<std::mutex> lock(*mutex_);
-    if (!canBeginDecodePublicationWithoutLock())
+    const bool                  nested = async_bookkeeping_->active_exec_steps > 0;
+    if (nested) {
+        std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
+        if (!stream_cache_resource_ || stream_cache_resource_->isResourceReleased()
+            || async_bookkeeping_->unknown_gpu_use) {
+            return false;
+        }
+    } else if (!canBeginExecutionStepWithoutLock()) {
         return false;
-    if (dspark_publication_unit && !isFakeStream() && maxBatchSize() == 1 && !hasNumBeams()
-        && !kvCache().dspark_decode_publication_unit) {
-        auto& resource = kvCacheMutable();
-        resource.dspark_decode_publication_unit = dspark_publication_unit;
-        resource.dspark_decode_start = std::max(0, seqLength() - 1);
     }
-    ++async_bookkeeping_->submissions;
+    if (decode_publication_unit && !isFakeStream() && maxBatchSize() == 1 && !hasNumBeams()
+        && !hasErrorWithoutLock() && !isFinished() && !kvCache().decode_publication_unit) {
+        auto& resource = kvCacheMutable();
+        resource.decode_publication_unit = decode_publication_unit;
+        resource.decode_start = std::max(0, seqLength() - 1);
+    }
+    ++async_bookkeeping_->active_exec_steps;
     {
         std::lock_guard<std::mutex> wait_lock(async_bookkeeping_->mu);
         async_bookkeeping_->cv.notify_all();
@@ -328,40 +336,71 @@ bool GenerateStream::beginDecodePublicationSubmission(size_t dspark_publication_
     return true;
 }
 
-void GenerateStream::retainUnknownDecodePublication(const std::shared_ptr<GenerateStream>& owner) {
+void GenerateStream::retainUnknownGpuUse(const std::shared_ptr<GenerateStream>& owner) {
     std::lock_guard<std::mutex> lock(*mutex_);
     RTP_LLM_CHECK(owner.get() == this);
-    const bool first_unknown = !unknown_decode_publication_;
-    if (first_unknown) {
-        const auto& manager = stream_cache_resource_->resourceContext().cache_manager;
-        unknown_decode_kv_frozen_ = manager && manager->freezeUnknownDecodeWriter(stream_cache_resource_->kvCache());
+    bool first_unknown = false;
+    {
+        std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
+        first_unknown                     = !async_bookkeeping_->unknown_gpu_use;
+        async_bookkeeping_->unknown_gpu_use = true;
+        // Native FROZEN holds now protect KV/endpoint allocations independently of
+        // ordinary request refs. Install the per-instance self-hold via noexcept
+        // shared_ptr refcount retention so cleanup paths never fail to retain owner.
+        if (!unknown_gpu_self_hold_.owner) {
+            unknown_gpu_self_hold_.owner = owner;
+        }
     }
-    // Native FROZEN holds now protect KV/endpoint allocations independently of
-    // ordinary request refs. Keep this owner only for unpooled device tensors
-    // and pinned host snapshots that an unproven writer may still access.
-    unknown_decode_publication_ = owner;
-    // Set the code before emitting the bitmask event, so reporting does not
-    // construct a diagnostic string on this destructor/error path. Keep the
-    // first error (including cancellation) and the actual UNKNOWN owner.
+    bool kv_frozen = false;
+    if (first_unknown) {
+        try {
+            const auto& manager = stream_cache_resource_->resourceContext().cache_manager;
+            kv_frozen           = manager && manager->freezeUnknownDecodeWriter(stream_cache_resource_->kvCache());
+        } catch (...) {
+            kv_frozen = false;
+        }
+        if (kv_frozen) {
+            std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
+            async_bookkeeping_->unknown_gpu_kv_frozen = true;
+        }
+    }
+    // Set the code and emit the terminal event before logging, so an allocation
+    // failure in formatting never leaves waiting consumers asleep on consumer_cv_.
     if (generate_status_->error_info.ok())
         generate_status_->error_info.setErrorCode(ErrorCode::EXECUTION_EXCEPTION);
     try {
-        if (first_unknown)
-            RTP_LLM_LOG_ERROR("Decode writer completion UNKNOWN; KV pages frozen, unpooled tensors retained");
         reportEventWithoutLock(StreamEvents::Error, ErrorCode::EXECUTION_EXCEPTION, "");
     } catch (...) {} // Notification failure cannot undo installed physical/tensor protection.
+    try {
+        if (first_unknown) {
+            if (kv_frozen) {
+                RTP_LLM_LOG_ERROR("GPU writer completion UNKNOWN; KV pages frozen, unpooled tensors retained");
+            } else {
+                RTP_LLM_LOG_ERROR(
+                    "GPU writer completion UNKNOWN; KV freeze unavailable or failed, retaining ordinary KV and tensor references");
+            }
+        }
+    } catch (...) {}
 }
 
-void GenerateStream::endDecodePublicationSubmission() {
+void GenerateStream::endExecutionStep() {
     bool release = false;
     {
         std::lock_guard<std::mutex> lock(*mutex_);
-        RTP_LLM_CHECK(async_bookkeeping_->submissions > 0);
-        --async_bookkeeping_->submissions;
-        if (!async_bookkeeping_->submissions && !hasPendingAsyncBookkeeping())
-            release = async_bookkeeping_->defer_release.exchange(false);
+        std::lock_guard<std::mutex> wait_lock(async_bookkeeping_->mu);
+        RTP_LLM_CHECK(async_bookkeeping_->active_exec_steps > 0);
+        --async_bookkeeping_->active_exec_steps;
+        if (!async_bookkeeping_->active_exec_steps && !hasPendingAsyncBookkeeping())
+            release = async_bookkeeping_->defer_release.exchange(false, std::memory_order_acq_rel);
     }
-    if (release) tryReleaseResourceAfterBookkeeping();
+    if (release) {
+        try {
+            tryReleaseResourceAfterBookkeeping();
+        } catch (...) {
+            async_bookkeeping_->defer_release.store(true, std::memory_order_release);
+            throw;
+        }
+    }
 }
 
 bool GenerateStream::tryHoldPrefillResources() {
@@ -374,21 +413,35 @@ bool GenerateStream::tryHoldPrefillResources() {
 }
 
 void GenerateStream::incPendingAsyncBookkeeping() {
+    std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
     async_bookkeeping_->count.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void GenerateStream::decPendingAsyncBookkeepingAndMaybeRelease() {
-    int prev = async_bookkeeping_->count.fetch_sub(1, std::memory_order_acq_rel);
-    RTP_LLM_CHECK(prev >= 1);
-    if (prev == 1) {
-        {
-            std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
+    bool became_zero    = false;
+    bool should_release = false;
+    {
+        std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
+        int prev = async_bookkeeping_->count.fetch_sub(1, std::memory_order_acq_rel);
+        RTP_LLM_CHECK(prev >= 1);
+        if (prev == 1) {
+            became_zero = true;
+            if (async_bookkeeping_->active_exec_steps.load(std::memory_order_acquire) == 0) {
+                should_release = async_bookkeeping_->defer_release.exchange(false, std::memory_order_acq_rel);
+            }
         }
+    }
+    if (became_zero) {
         async_bookkeeping_->cv.notify_all();
         // The last worker performs any deferred release after its update lock
         // has unwound, so releaseResource() can safely re-enter mutex_.
-        if (async_bookkeeping_->defer_release.exchange(false, std::memory_order_acq_rel)) {
-            tryReleaseResourceAfterBookkeeping();
+        if (should_release) {
+            try {
+                tryReleaseResourceAfterBookkeeping();
+            } catch (...) {
+                async_bookkeeping_->defer_release.store(true, std::memory_order_release);
+                throw;
+            }
         }
     }
 }
@@ -1274,18 +1327,58 @@ bool GenerateStream::canReserveMtpCacheWithoutBookkeepingJoin(const MtpAsyncDevi
         if (group.policy.group_type != CacheGroupType::SWA) {
             continue;
         }
-        const int64_t block_tokens   = group.seqSizePerBlock();
-        const int64_t retained_pages = std::max(1u, group.policy.active_tail_blocks) + reserve_step_;
+        if (group.policy.sliding_window_size <= 0) {
+            return false;
+        }
+        const int64_t block_tokens = group.spec != nullptr ? static_cast<int64_t>(group.seqSizePerBlock()) : 0;
+        if (block_tokens <= 0 || reserve_step_ > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            return false;
+        }
+        const int64_t active_tail = static_cast<int64_t>(std::min<uint32_t>(
+            std::max(1u, group.policy.active_tail_blocks), static_cast<uint32_t>(std::numeric_limits<int>::max())));
+        const bool initial_reuse_enabled =
+            group.policy.enable_prefix_reuse && stream_cache_resource_->reuseCache()
+            && !(stream_cache_resource_->resourceContext().role_type == RoleType::DECODE
+                 && manager->cacheConfig().disable_decode_first_malloc_device_reuse);
+        const int64_t prefill_tail =
+            initial_reuse_enabled ?
+                std::min<int64_t>(active_tail, std::max<int64_t>(1, manager->cacheConfig().reuse_cache_tail_blocks)) :
+                active_tail;
+        const int64_t history_tokens               = static_cast<int64_t>(group.policy.sliding_window_size);
+        const int64_t min_history_blocks           = 1 + (history_tokens - 1) / block_tokens;
+        const bool    is_single_tail_scratch_state = active_tail == 1 && !group.policy.validate_tail_blocks;
+        // Multi-block SWA groups (e.g., swa_kv) must cover the declared SWA window before joining
+        // asynchronously; a short prefill tail (reuse_cache_tail_blocks < active_tail_blocks) is
+        // unlocked once committed decode has pushed the history window past prefill_tail_start.
+        if (!is_single_tail_scratch_state) {
+            if (active_tail < 2 || active_tail - 1 < min_history_blocks) {
+                return false;
+            }
+            if (prefill_tail - 1 < min_history_blocks) {
+                const int64_t committed_seq_len = static_cast<int64_t>(seqLength());
+                const int64_t input_len         = static_cast<int64_t>(inputLength());
+                const int64_t prefill_slots     = input_len > 0 ? (input_len - 1) / block_tokens + 1 : 0;
+                const int64_t prefill_tail_start = std::max<int64_t>(0, prefill_slots - prefill_tail);
+                const int64_t earliest_history_slot =
+                    committed_seq_len - 1 > history_tokens ? (committed_seq_len - 1 - history_tokens) / block_tokens : 0;
+                if (committed_seq_len <= input_len || earliest_history_slot < prefill_tail_start) {
+                    return false;
+                }
+            }
+        }
+        const int64_t retained_pages = manager->swaRetainedDecodeBlocks(
+            group, static_cast<int64_t>(reserve_step_), stream_cache_resource_->reuseCache());
         // pre-sampler joins the preceding host commit before another dispatch.
         // Thus the oldest unfinished KV consumer is at most two MTP advances
         // behind this bound. Account for window, forward reservation, and page
         // alignment; pruning beyond this retained tail cannot touch its pages.
-        // A state-cache group without a declared window conservatively needs a
-        // whole logical page. Keep the allocator's existing retention policy.
-        const int64_t history_tokens =
-            group.policy.sliding_window_size > 0 ? group.policy.sliding_window_size : block_tokens;
-        if (block_tokens <= 0 || retained_pages < 2
-            || (retained_pages - 1) * block_tokens < history_tokens + 2LL * state.max_mtp_advance + reserve_step_ + 2) {
+        const int64_t retained_capacity_tokens =
+            (retained_pages - 1) > std::numeric_limits<int64_t>::max() / block_tokens ?
+                std::numeric_limits<int64_t>::max() :
+                (retained_pages - 1) * block_tokens;
+        if (retained_pages < 2
+            || retained_capacity_tokens
+                   < history_tokens + 2LL * state.max_mtp_advance + static_cast<int64_t>(reserve_step_) + 2) {
             return false;
         }
     }
@@ -1622,18 +1715,6 @@ void GenerateStream::matchStopWordsList(int batch_id) {
     }
 }
 
-std::shared_ptr<const DecodeEndpoint> GenerateStream::latestDecodePublicationEndpoint() const {
-    std::lock_guard<std::mutex> lock(*mutex_);
-    return stream_cache_resource_ ? kvCache().decode_endpoint : nullptr;
-}
-
-void GenerateStream::setDecodePublicationCandidates(BatchKVCacheResource::DecodeEndpoints candidates) {
-    std::lock_guard<std::mutex> lock(*mutex_);
-    if (!stream_cache_resource_ || hasErrorWithoutLock() || isFinished()) return;
-    auto& resource = kvCacheMutable();
-    resource.decode_provisional_endpoints = std::move(candidates);
-}
-
 void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     // Worker-thread MTP bookkeeping updates tokens/output and finish checks
     // before the next async dispatch. The speculative propose_step+1 window
@@ -1696,16 +1777,16 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     // Check raw GPU acceptance as well as host-clipped counts before any block swap:
     // CompleteTokenIds::update() may clamp num_new_tokens to maxTokenNum(), whereas the GPU
     // advanceLinearCacheBlockTable permutes using the unclipped GPU accept count. Also reject
-    // forced speculative swaps (seq_size_per_block > 1) once dspark_release_computed_end is locked.
+    // forced speculative swaps (seq_size_per_block > 1) once decode_release_computed_end is locked.
     const int max_step_accept = std::max(accept_token_num, raw_accept_token_num);
     if (max_step_accept > 1 && stream_cache_resource_ && resourceContext().cache_manager) {
         const int  seq_size_per_block = seqSizePerBlock();
         const bool blocks_overflow_or_invalid =
             seq_size_per_block <= 0 || (seq_size_per_block > 1 && max_step_accept > seq_size_per_block);
         const bool forced_post_freeze_swap =
-            kvCache().dspark_release_computed_end.has_value() && seq_size_per_block > 1 && accept_token_num > 1;
+            kvCache().decode_release_computed_end.has_value() && seq_size_per_block > 1 && accept_token_num > 1;
         if (blocks_overflow_or_invalid || forced_post_freeze_swap) {
-            kvCacheMutable().dspark_release_linear_state_invalid = true;
+            kvCacheMutable().decode_release_linear_state_invalid = true;
         }
     }
 
@@ -1826,15 +1907,11 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     if (remoteCacheDecodePublicationEnabled() && stream_cache_resource_
         && resourceContext().role_type == RoleType::DECODE && seqLength() > 0) {
         auto& resource = kvCacheMutable();
+        const auto unit = resource.decode_publication_unit;
+        if (!unit || resource.decode_release_computed_end) return;
         size_t final_computed = seqLength() - 1;
         const bool finished = generate_status_->checkFinished();
-        const auto unit = resource.dspark_decode_publication_unit;
-        if (unit && resource.dspark_release_computed_end) return;
-        const size_t prefix = std::max(0, old_seq_length - 1);
-        auto& candidates = resource.decode_provisional_endpoints;
-        if (finished && (unit || std::any_of(candidates.begin(), candidates.end(), [&](const auto& endpoint) {
-                                  return endpoint && endpoint->end > prefix && endpoint->end <= final_computed;
-                              }))) {
+        if (finished) {
             // Keep the normal output/termination path intact. At maxlen it can
             // skip checking stops inside the speculative packet. A stop also
             // limits what can be published, even when the output has advanced
@@ -1857,27 +1934,12 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
                     break;
                 }
             }
-        }
-        if (unit) {
             // The original processor fence proves both writers. Record the
             // clipped end for release without scanning pages or enqueuing I/O.
-            if (finished && hasEventWithoutLock(StreamEvents::GenerateDone) && !hasErrorWithoutLock()) {
-                resource.dspark_release_computed_end = final_computed;
-            }
-            return;
-        }
-        if (resource.decode_endpoint && resource.decode_endpoint->end > final_computed) resource.decode_endpoint.reset();
-        // The fallback already bounded each candidate by both writer ranges.
-        for (auto& endpoint : candidates) {
-            if (endpoint && endpoint->end <= final_computed
-                && (!resource.decode_endpoint || endpoint->end > resource.decode_endpoint->end)) {
-                resource.decode_endpoint = std::move(endpoint);
+            if (hasEventWithoutLock(StreamEvents::GenerateDone) && !hasErrorWithoutLock()) {
+                resource.decode_release_computed_end = final_computed;
             }
         }
-        candidates.clear();
-        if (finished && hasEventWithoutLock(StreamEvents::GenerateDone)
-            && !hasErrorWithoutLock() && resource.decode_endpoint)
-            stream_cache_resource_->publishCompletedDecode(final_computed);
     }
 
 }
@@ -1974,34 +2036,17 @@ void GenerateStream::update(const StreamUpdateInfo& update_info) {
     // 即使 moveToNext() 还未被调度器轮询，这里也能拿到与事件一致的"已完成"判断。
     bool is_done = generate_status_->checkFinished();
 
-    // Ordinary output dispatch has already joined the model writer. Retain a
-    // newly completed native endpoint before remapping, without another GPU
-    // wait or an early upload. Speculative capture uses its actual writer table.
+    // All Decode publication runs at query release. Record only the final
+    // computed endpoint on GenerateDone once the stream finishes cleanly.
     if (!isFakeStream() && !hasEventWithoutLock(StreamEvents::Error) && !hasErrorWithoutLock()
-        && resourceContext().cache_manager && num_new_tokens == 1 && currentBatchSize() == 1
+        && num_new_tokens == 1 && currentBatchSize() == 1
         && remoteCacheDecodePublicationEnabled() && resourceContext().role_type == RoleType::DECODE
-        && stream_cache_resource_->reuseCache() && seqLength() > 0) {
+        && stream_cache_resource_->reuseCache() && seqLength() > 0 && is_done
+        && hasEventWithoutLock(StreamEvents::GenerateDone)) {
         auto& resource = kvCacheMutable();
-        const auto& manager = resourceContext().cache_manager;
-        if (manager->cacheConfig().mtp_sub_configs.empty()) {
-            const size_t unit = manager->decodePublicationUnit();
-            const size_t computed = seqLength() - 1;
-            const size_t previous_computed = old_seq_length > 0 ? old_seq_length - 1 : 0;
-            if (unit && previous_computed / unit < computed / unit) {
-                try {
-                    const size_t h = computed / unit * unit;
-                    if (auto endpoint = manager->retainDecodeEndpoint(resource, h, resource.decode_endpoint)) {
-                        resource.decode_endpoint = std::move(endpoint);
-                    } else {
-                        RTP_LLM_LOG_WARNING("optional Decode endpoint capture failed: H=%zu", h);
-                    }
-                } catch (const std::exception& error) {
-                    RTP_LLM_LOG_WARNING("optional Decode endpoint capture failed: %s", error.what());
-                }
-            }
+        if (resource.decode_publication_unit && !resource.decode_release_computed_end) {
+            resource.decode_release_computed_end = static_cast<size_t>(seqLength() - 1);
         }
-        if (is_done && hasEventWithoutLock(StreamEvents::GenerateDone))
-            stream_cache_resource_->publishCompletedDecode(seqLength() - 1);
     }
 
     if (!is_done || stream_cache_resource_->reuseCache()) {

@@ -1,9 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
-#include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -86,7 +87,9 @@ public:
                                                          const RequiredPositions& required_positions = {}) const = 0;
     void                                   reference(BlockIds& block_ids, const BlockIndicesType& new_block_indices);
     void reference(const BlockIndicesType& block_indices, DeviceBlockRefType ref_type = DeviceBlockRefType::REQUEST);
-    void unreference(const BlockIndicesType& block_indices, DeviceBlockRefType ref_type = DeviceBlockRefType::REQUEST);
+    void unreference(const BlockIndicesType& block_indices,
+                     DeviceBlockRefType      ref_type  = DeviceBlockRefType::REQUEST,
+                     bool*                   committed = nullptr);
     std::unordered_map<int, torch::Tensor> allLayerCacheBase() const;
     std::unordered_map<int, torch::Tensor> allLayerScaleCacheBase() const;
     BlockAddrInfo                          convertIndexToAddr(int layer_id, int block_id) const;
@@ -118,8 +121,9 @@ public:
 
 protected:
     int prefillTailBlocks(int reuse_tail_blocks, bool enable_reuse_cache) const {
-        return enable_reuse_cache && prefixReuseEnabled() ? reuse_tail_blocks :
-                                                            static_cast<int>(std::max<size_t>(1, activeTailBlocks()));
+        const size_t clamped_active_tail = std::min<size_t>(
+            std::max<size_t>(1, activeTailBlocks()), static_cast<size_t>(std::numeric_limits<int>::max()));
+        return enable_reuse_cache && prefixReuseEnabled() ? reuse_tail_blocks : static_cast<int>(clamped_active_tail);
     }
 
     static GroupBase makeLegacyCacheGroup(KVCacheSpecPtr spec, const CacheGroupPolicy& policy) {

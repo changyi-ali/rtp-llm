@@ -441,28 +441,44 @@ TEST(CacheTopologyTest, GroupDerivesKernelBlocksFromSpec) {
     ASSERT_EQ(group.kernelBlocksPerKvBlock(), 4u);
 }
 
-TEST(BatchKVCacheResourceTest, DecodeEosMetadataFollowsResourceSwapAndResetsForNewResource) {
+TEST(BatchKVCacheResourceTest, SwapAndClearPreserveDecodeLifecycleAndResetCleanly) {
     BatchKVCacheResource first, second;
     first.resetBatchSize(1);
     second.resetBatchSize(1);
-    const auto eos = BatchKVCacheResource::DecodePublicationClock::now();
+    const auto eos = BatchKVCacheResource::DecodePublicationClock::now() - std::chrono::seconds(5);
+    first.decode_publication_unit = 8;
+    first.decode_start = 4;
+    first.decode_release_computed_end = 16;
     first.recordDecodePublicationEos(eos);
+    first.recordDecodePublicationEos(eos + std::chrono::seconds(1));
+    const auto deadline = first.decodePublicationDeadline(std::chrono::seconds(2), eos);
     ASSERT_TRUE(first.recordPrefillComputedEnd(3));
-    first.decodeCompletionSubmitted() = true;
     first.swap(second);
-    EXPECT_FALSE(first.decodePublicationEos());
+    EXPECT_EQ(first.decode_publication_unit, 0u);
+    EXPECT_EQ(first.decode_start, 0u);
+    EXPECT_FALSE(first.decode_release_computed_end);
     EXPECT_FALSE(first.prefillComputedEnd());
-    EXPECT_FALSE(first.decodeCompletionSubmitted());
-    EXPECT_EQ(second.decodePublicationEos(), eos);
+    EXPECT_FALSE(first.decodePublicationEos());
+    EXPECT_EQ(second.decode_publication_unit, 8u);
+    EXPECT_EQ(second.decode_start, 4u);
+    EXPECT_EQ(second.decode_release_computed_end, 16u);
     EXPECT_EQ(second.prefillComputedEnd(), 3);
-    EXPECT_TRUE(second.decodeCompletionSubmitted());
+    EXPECT_EQ(second.decodePublicationEos(), eos);
+    EXPECT_EQ(second.decodePublicationDeadline(std::chrono::seconds(99)), deadline);
+    BatchKVCacheResource remapped;
+    remapped.resetBatchSize(1);
+    second.swapBlockStorage(remapped);
+    EXPECT_EQ(second.decodePublicationEos(), eos);
+    EXPECT_EQ(second.decodePublicationDeadline(std::chrono::seconds(99)), deadline);
     second.resetBatchSize(1);  // Same request geometry is not a new lifecycle.
-    EXPECT_EQ(second.decodePublicationEos(), eos);
+    EXPECT_EQ(second.decode_publication_unit, 8u);
     EXPECT_EQ(second.prefillComputedEnd(), 3);
+    EXPECT_EQ(second.decodePublicationEos(), eos);
     second.clearBlocks();
-    EXPECT_FALSE(second.decodePublicationEos());
+    EXPECT_EQ(second.decode_publication_unit, 0u);
+    EXPECT_FALSE(second.decode_release_computed_end);
     EXPECT_FALSE(second.prefillComputedEnd());
-    EXPECT_FALSE(second.decodeCompletionSubmitted());
+    EXPECT_FALSE(second.decodePublicationEos());
 }
 
 TEST(BatchKVCacheResourceTest, BasicBatchOperations_WorkAsExpected) {
@@ -520,28 +536,13 @@ TEST(BatchKVCacheResourceTest, BasicBatchOperations_WorkAsExpected) {
     ASSERT_EQ(batch.cacheResource(0).kernelBlocks("group0"), (BlockIndicesType{6, 7}));
 }
 
-TEST(BatchKVCacheResourcePublicationTest, ResourceOwnsFixedDeadlineOnceAndFallbackState) {
+TEST(BatchKVCacheResourcePublicationTest, PrefillComputedEndIsEstablishedOnce) {
     BatchKVCacheResource resource;
-    using Clock = BatchKVCacheResource::DecodePublicationClock;
-    const auto eos = Clock::now();
-    resource.recordDecodePublicationEos(eos);
-    resource.recordDecodePublicationEos(eos + std::chrono::seconds(1));
-    EXPECT_EQ(resource.decodePublicationEos(), eos);
-    const auto deadline = resource.decodePublicationDeadline(std::chrono::seconds(2), eos);
-    EXPECT_EQ(deadline, eos + std::chrono::seconds(2));
-    EXPECT_TRUE(resource.beginDecodePublication(eos));
-    EXPECT_FALSE(resource.beginDecodePublication(eos)); // Reentry cannot submit twice.
-    resource.endDecodePublication(); // Real capture uses ScopeRollback on exceptions too.
-    EXPECT_TRUE(resource.beginDecodePublication(eos + std::chrono::seconds(1)));
-    resource.endDecodePublication();
-    EXPECT_FALSE(resource.beginDecodePublication(eos + std::chrono::seconds(1)));
-    EXPECT_EQ(resource.decodePublicationDeadline(std::chrono::seconds(99)), deadline);
-    resource.clearBlocks();
     EXPECT_FALSE(resource.recordPrefillComputedEnd(-1));
     EXPECT_TRUE(resource.recordPrefillComputedEnd(0));
     EXPECT_FALSE(resource.recordPrefillComputedEnd(1));
-    resource.decodeCompletionSubmitted() = true;
-    EXPECT_FALSE(resource.beginDecodePublication()); // UNKNOWN cannot reopen an admitted request.
+    resource.clearBlocks();
+    EXPECT_TRUE(resource.recordPrefillComputedEnd(4));
 }
 
 }  // namespace test

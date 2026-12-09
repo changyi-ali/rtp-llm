@@ -907,6 +907,394 @@ TEST_F(DeviceSWACacheManagerTest, DecodeRestoresActiveTailAfterOneBlockPrefill) 
     group.unreference(blocks.blocks());
 }
 
+TEST_F(DeviceSWACacheManagerTest, RetainedDecodeBlocksMatchesSafetyBounds) {
+    // DSV4.1 (B=256, swa=128, active_tail_blocks=2, gamma=3 => max_mtp_advance=4, reserve=9):
+    // alloc_span = 9 + 2*4 = 17 => R_alloc = 2 + ceil(17/256) = 3,
+    // R_async = 1 + ceil((128 + 17 + 2)/256) = 2 => 3.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 256, 128, 9, 4), 3);
+    // DSV4.1 (B=256, swa=128, tail=2, gamma=5 => max_mtp_advance=6, reserve=15):
+    // alloc_span = 15 + 12 = 27 => R_alloc = 3, R_async = 2 => 3.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 256, 128, 15, 6), 3);
+    // Partial-acceptance safety bound (B=256, swa=128, tail=2, gamma=65 => advance=66, reserve=195):
+    // alloc_span = 195 + 2*66 = 327 => R_alloc = 2 + ceil(327/256) = 4 (prevents backfill churn),
+    // R_async = 1 + ceil((128 + 327 + 2)/256) = 3 => 4.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 256, 128, 195, 66), 4);
+    // Async bound dominates on valid prefill-covered topology (B=16, swa=16, tail=2, gamma=6 => advance=7, reserve=18):
+    // alloc_span = 18 + 14 = 32 => R_alloc = 2 + 2 = 4, R_async = 1 + ceil((16 + 32 + 2)/16) = 5 => 5.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 16, 16, 18, 7), 5);
+    // Unbounded/zero sliding_window_size falls back to history_tokens = block_size inside retainedDecodeBlocks.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 16, 0, 18, 7), 5);
+    // Extreme overflow inputs saturate cleanly without signed UB.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(
+                  2, 1, 128, std::numeric_limits<int64_t>::max(), 4),
+              std::numeric_limits<int>::max());
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(
+                  2, 256, 128, 9, std::numeric_limits<int64_t>::max()),
+              std::numeric_limits<int>::max());
+    // Synchronous decode without MTP (max_mtp_advance=0): unvalidated single-block scratch state keeps
+    // tail + ceil(reserve/B); bounded attention groups (validate_tail_blocks or tail>1, sliding_window_size>0)
+    // also keep the full sliding window plus reserve lookahead.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(1, 256, 0, 0, 0), 1);
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(1, 256, 128, 0, 0, 0, false), 1);
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(1, 256, 128, 0, 0, 0, true), 2);
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 4, 8, 0, 0), 3);
+    // Synchronous bounded attention: with B=64, swa=128, reserve=9 -> 1 + ceil(137/64) = 4;
+    // with B=256, swa=128, reserve=9 -> ceil(137/256) = 1 -> retained = max(2 + 1, 2) = 3.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 64, 128, 9, 0), 4);
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(1, 64, 128, 9, 0, 0, true), 4);
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(1, 64, 128, 9, 0, 0, false), 2);
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 256, 128, 9, 0), 3);
+    // DSV4.1 hca_state under async MTP retains 2 blocks so the active block is protected during concurrent reads.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(1, 256, 128, 9, 4), 2);
+    // Larger active_tail_blocks is preserved.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(4, 256, 128, 9, 4), 5);
+    // Prefix-reusable groups with mixed decode publication span (unit=512 across swa_kv=256 and csa_state=512)
+    // retain enough slots so the latest aligned checkpoint stays covered until the next publication boundary.
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(2, 256, 128, 9, 4, 512), 4);
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(1, 512, 128, 9, 4, 512), 3);
+    EXPECT_EQ(DeviceSWACacheManager::retainedDecodeBlocks(1, 512, 128, 9, 4, 0), 2);
+}
+
+TEST_F(DeviceSWACacheManagerTest, RemoveSkippedBlocks_SynchronousWindowFloorAndMixedPublicationCheckpoint) {
+    // Synchronous bounded attention with B=64, swa=128, reserve=9: prefill at seq_len=183 populates
+    // slots [0,1,2] covering [55..182], then decode at seq_len=184 allocates slot 3 and keeps slot 0 live.
+    for (const int active_tail : {2, 1}) {
+        auto policy                = makePolicy(false);
+        policy.active_tail_blocks  = active_tail;
+        policy.validate_tail_blocks = true;
+        policy.sliding_window_size = 128;
+        DeviceSWACacheManager group({}, makeDsv4StateSpec(64), block_pool_, 0, policy, 2, /*max_mtp_advance=*/0);
+        ASSERT_EQ(group.retainedDecodeBlocks(9), 4);
+
+        BlockIds blocks;
+        ASSERT_TRUE(group.malloc(blocks, 183, false, 0));
+        ASSERT_EQ(blocks.blocksNum(), 3u);
+        ASSERT_EQ(validBlockCount(blocks.blocks()), 3u);
+        const BlockIdxType slot0_block = blocks.blocks()[0];
+        ASSERT_FALSE(isNullBlockIdx(slot0_block));
+
+        ASSERT_TRUE(group.mallocForDecode(blocks, 184, false, 9));
+        group.removeSkippedBlocks(blocks, false, 9);
+        ASSERT_EQ(blocks.blocksNum(), 4u);
+        EXPECT_EQ(blocks.blocks()[0], slot0_block);
+        EXPECT_EQ(validBlockCount(blocks.blocks()), 4u);
+        group.unreference(blocks.blocks());
+        EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+    }
+
+    // Ineligible requests (enable_reuse_cache == false) do not retain extra blocks for decode publication.
+    {
+        auto policy                = makePolicy(true);
+        policy.active_tail_blocks  = 2;
+        policy.sliding_window_size = 128;
+        DeviceSWACacheManager group({}, makeDsv4StateSpec(256), block_pool_, 0, policy, 2, 0, /*decode_publication_unit=*/512);
+        EXPECT_EQ(group.retainedDecodeBlocks(0, /*enable_reuse_cache=*/true), 3);
+        EXPECT_EQ(group.retainedDecodeBlocks(0, /*enable_reuse_cache=*/false), 2);
+    }
+
+    // DSV4.1 mixed SWA spans under decode publication (unit=512): swa_kv (B=256, tail=2) must keep slot 1
+    // at seq_len=1017 so checkpoint 512 remains intact, while csa_state (B=512, tail=1) must keep slot 0.
+    {
+        auto swa_policy                = makePolicy(true);
+        swa_policy.active_tail_blocks  = 2;
+        swa_policy.sliding_window_size = 128;
+        DeviceSWACacheManager swa_group({}, makeDsv4StateSpec(256), block_pool_, 0, swa_policy, 2, 4, 512);
+        ASSERT_EQ(swa_group.retainedDecodeBlocks(9, true), 4);
+
+        BlockIds swa_blocks;
+        ASSERT_TRUE(swa_group.malloc(swa_blocks, 512, true, 0));
+        ASSERT_EQ(swa_blocks.blocksNum(), 2u);
+        const BlockIdxType swa_slot1 = swa_blocks.blocks()[1];
+        ASSERT_FALSE(isNullBlockIdx(swa_slot1));
+        for (int len : {768, 769, 1017}) {
+            ASSERT_TRUE(swa_group.mallocForDecode(swa_blocks, len, true, 9));
+            swa_group.removeSkippedBlocks(swa_blocks, true, 9);
+        }
+        ASSERT_EQ(swa_blocks.blocksNum(), 5u);
+        EXPECT_EQ(swa_blocks.blocks()[1], swa_slot1);
+        EXPECT_EQ(validBlockCount(swa_blocks.blocks()), 4u);
+        swa_group.unreference(swa_blocks.blocks());
+
+        auto state_policy                = makePolicy(false);
+        state_policy.enable_prefix_reuse = true;
+        state_policy.sliding_window_size = 128;
+        DeviceSWACacheManager state_group({}, makeDsv4StateSpec(512), block_pool_, 1, state_policy, 1, 4, 512);
+        ASSERT_EQ(state_group.retainedDecodeBlocks(9, true), 3);
+
+        BlockIds state_blocks;
+        ASSERT_TRUE(state_group.malloc(state_blocks, 512, true, 0));
+        ASSERT_EQ(state_blocks.blocksNum(), 1u);
+        const BlockIdxType state_slot0 = state_blocks.blocks()[0];
+        ASSERT_FALSE(isNullBlockIdx(state_slot0));
+        for (int len : {513, 1017}) {
+            ASSERT_TRUE(state_group.mallocForDecode(state_blocks, len, true, 9));
+            state_group.removeSkippedBlocks(state_blocks, true, 9);
+        }
+        ASSERT_EQ(state_blocks.blocksNum(), 3u);
+        EXPECT_EQ(state_blocks.blocks()[0], state_slot0);
+        EXPECT_EQ(validBlockCount(state_blocks.blocks()), 3u);
+        state_group.unreference(state_blocks.blocks());
+        EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+    }
+}
+
+TEST_F(DeviceSWACacheManagerTest, RemoveSkippedBlocks_SynchronousHcaStateRetainsSingleActiveBlock) {
+    auto spec                   = makeDsv4StateSpec(256);
+    auto policy                 = makePolicy(false);
+    policy.active_tail_blocks   = 1;
+    policy.validate_tail_blocks = false;
+    policy.sliding_window_size  = 128;
+    DeviceSWACacheManager group({}, spec, block_pool_, 0, policy, 2, /*max_mtp_advance=*/0);
+    ASSERT_EQ(group.retainedDecodeBlocks(0), 1);
+
+    BlockIds blocks;
+    ASSERT_TRUE(group.malloc(blocks, 256, false, 0));
+    ASSERT_EQ(validBlockCount(blocks.blocks()), 1u);
+
+    ASSERT_TRUE(group.mallocForDecode(blocks, 257, false, 0));
+    group.removeSkippedBlocks(blocks, false, 0);
+    ASSERT_EQ(blocks.blocks().size(), 2u);
+    EXPECT_TRUE(isNullBlockIdx(blocks.blocks()[0]));
+    EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[1]));
+    EXPECT_EQ(validBlockCount(blocks.blocks()), 1u);
+
+    ASSERT_TRUE(group.mallocForDecode(blocks, 513, false, 0));
+    group.removeSkippedBlocks(blocks, false, 0);
+    ASSERT_EQ(blocks.blocks().size(), 3u);
+    EXPECT_TRUE(isNullBlockIdx(blocks.blocks()[0]));
+    EXPECT_TRUE(isNullBlockIdx(blocks.blocks()[1]));
+    EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[2]));
+    EXPECT_EQ(validBlockCount(blocks.blocks()), 1u);
+
+    group.unreference(blocks.blocks());
+    EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+}
+
+TEST_F(DeviceSWACacheManagerTest, RemoveSkippedBlocks_DecodeRetainedWindowZeroThrashingAndSafeAsyncMargin) {
+    struct Case {
+        int block_size;
+        int sliding_window;
+        int reserve_step;
+        int max_mtp_advance;
+        int expected_retained;
+    };
+    const std::vector<Case> cases = {
+        {256, 128, 9, 4, 3},  // Allocator bound (3) dominates async bound (2)
+        {16, 16, 18, 7, 5},   // Async bound (5) dominates allocator bound (4), prefill tail=2 covers swa=16
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(::testing::Message()
+                     << "block_size=" << c.block_size << " swa=" << c.sliding_window
+                     << " reserve=" << c.reserve_step << " max_mtp_advance=" << c.max_mtp_advance);
+        auto spec                  = makeDsv4StateSpec(c.block_size);
+        auto policy                = makePolicy(false);
+        policy.active_tail_blocks  = 2;
+        policy.sliding_window_size = c.sliding_window;
+        DeviceSWACacheManager group({}, spec, block_pool_, 0, policy, 2, c.max_mtp_advance);
+        EXPECT_EQ(group.retainedDecodeBlocks(c.reserve_step), c.expected_retained);
+
+        // Start on a misaligned prompt length so prefill-to-decode coverage is exercised too.
+        const int start_len      = c.block_size * 2 + 1;
+        const int total_grow     = c.block_size * 6 + c.block_size / 2;
+        const int estimated_peak = group.estimatePeakNeedBlocks(start_len, {}, total_grow, c.reserve_step, false);
+        const int batch_est_peak =
+            group.estimateInitialBatchPeakNeedBlocks(start_len, start_len, total_grow, c.reserve_step, false, 1);
+        EXPECT_EQ(estimated_peak, batch_est_peak);
+
+        BlockIds blocks;
+        ASSERT_TRUE(group.malloc(blocks, start_len, false, 0));
+        int       observed_peak   = static_cast<int>(total_blocks_ - block_pool_->freeBlocksNum());
+        bool      observed_pruned = false;
+        const int history_tokens  = c.sliding_window > 0 ? c.sliding_window : c.block_size;
+
+        // Exercise step-by-step growth across block/reserve boundaries and multi-token advances.
+        std::vector<int> seq_lens;
+        for (int b = 2; b < 9; ++b) {
+            const int boundary = b * c.block_size;
+            for (int delta = -c.reserve_step - 1; delta <= 2; ++delta) {
+                const int candidate = boundary + delta;
+                if (candidate >= start_len + 1 && candidate <= start_len + total_grow
+                    && (seq_lens.empty() || candidate > seq_lens.back())) {
+                    seq_lens.push_back(candidate);
+                }
+            }
+        }
+        seq_lens.push_back(start_len + total_grow);
+
+        for (size_t idx = 0; idx < seq_lens.size(); ++idx) {
+            const int           seq_len = seq_lens[idx];
+            std::vector<size_t> backfilled;
+            ASSERT_TRUE(group.mallocForDecode(blocks, seq_len, false, c.reserve_step, &backfilled));
+            EXPECT_TRUE(backfilled.empty()) << "thrashing backfill at seq_len=" << seq_len;
+            observed_peak = std::max(observed_peak, static_cast<int>(total_blocks_ - block_pool_->freeBlocksNum()));
+            group.removeSkippedBlocks(blocks, false, c.reserve_step);
+
+            const auto&  row      = blocks.blocks();
+            const size_t live_cnt = validBlockCount(row);
+            EXPECT_LE(live_cnt, static_cast<size_t>(c.expected_retained));
+
+            size_t first_live_slot = row.size();
+            for (size_t slot = 0; slot < row.size(); ++slot) {
+                if (!isNullBlockIdx(row[slot])) {
+                    first_live_slot = std::min(first_live_slot, slot);
+                } else if (slot + static_cast<size_t>(c.expected_retained) < row.size()) {
+                    observed_pruned = true;
+                }
+            }
+            if (observed_pruned && first_live_slot < row.size()) {
+                EXPECT_LE(static_cast<int64_t>(first_live_slot) * c.block_size,
+                          static_cast<int64_t>(seq_len) - 2LL * c.max_mtp_advance - history_tokens - 2);
+            }
+        }
+        EXPECT_TRUE(observed_pruned);
+        EXPECT_GE(estimated_peak, observed_peak);
+
+        group.unreference(blocks.blocks());
+        EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+    }
+}
+
+TEST_F(DeviceSWACacheManagerTest, RemoveSkippedBlocks_PartialAcceptanceAfterAsyncUpperBoundHasZeroBackfillChurn) {
+    auto spec                  = makeDsv4StateSpec(256);
+    auto policy                = makePolicy(false);
+    policy.active_tail_blocks  = 2;
+    policy.sliding_window_size = 128;
+    constexpr int kReserveStep = 195;  // gamma=65 in DSpARK
+    constexpr int kMaxAdvance  = 66;
+    DeviceSWACacheManager group({}, spec, block_pool_, 0, policy, 2, kMaxAdvance);
+    ASSERT_EQ(group.retainedDecodeBlocks(kReserveStep), 4);
+
+    BlockIds blocks;
+    ASSERT_TRUE(group.mallocForDecode(blocks, 1020, false, kReserveStep));
+    group.removeSkippedBlocks(blocks, false, kReserveStep);
+
+    // Two async upper-bound reservations without intervening host commit: 1020 -> 1086 -> 1152.
+    std::vector<size_t> backfilled;
+    ASSERT_TRUE(group.mallocForDecode(blocks, 1020 + kMaxAdvance, false, kReserveStep, &backfilled));
+    EXPECT_TRUE(backfilled.empty());
+    group.removeSkippedBlocks(blocks, false, kReserveStep);
+
+    ASSERT_TRUE(group.mallocForDecode(blocks, 1020 + 2 * kMaxAdvance, false, kReserveStep, &backfilled));
+    EXPECT_TRUE(backfilled.empty());
+    group.removeSkippedBlocks(blocks, false, kReserveStep);
+
+    // Partial acceptance commits only +2 tokens (1022); active tail [2, 3] must remain materialized.
+    ASSERT_TRUE(group.mallocForDecode(blocks, 1022, false, kReserveStep, &backfilled));
+    EXPECT_TRUE(backfilled.empty());
+    EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[2]));
+    EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[3]));
+    group.removeSkippedBlocks(blocks, false, kReserveStep);
+    EXPECT_EQ(validBlockCount(blocks.blocks()), 4u);
+
+    group.unreference(blocks.blocks());
+    EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+}
+
+TEST_F(DeviceSWACacheManagerTest, EstimatePeakIncludesShortHorizonAsyncUpperBound) {
+    auto spec                  = makeDsv4StateSpec(256);
+    auto policy                = makePolicy(false);
+    policy.active_tail_blocks  = 2;
+    policy.sliding_window_size = 128;
+
+    // Synchronous speculative execution (max_mtp_advance=0): 501 + 2 + 9 = 512 fits in the existing 2 blocks.
+    DeviceSWACacheManager sync_group({}, spec, block_pool_, 0, policy, 2, /*max_mtp_advance=*/0);
+    BlockIds              sync_blocks;
+    ASSERT_TRUE(sync_group.malloc(sync_blocks, 501, false, 0));
+    ASSERT_EQ(validBlockCount(sync_blocks.blocks()), 2u);
+    EXPECT_EQ(
+        sync_group.estimatePeakNeedBlocks(501, sync_blocks.blocks(), /*remaining_tokens=*/2, /*reserve_step=*/9, false),
+        0);
+    EXPECT_EQ(
+        sync_group.estimateInitialBatchPeakNeedBlocks(501, 501, /*remaining_tokens=*/2, /*reserve_step=*/9, false, 1),
+        2);
+    sync_group.unreference(sync_blocks.blocks());
+    EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+
+    // Async speculative reservation (max_mtp_advance=4): an un-joined upper bound can advance to
+    // 505 and reserve up to 514 (3rd block).
+    DeviceSWACacheManager async_group({}, spec, block_pool_, 0, policy, 2, /*max_mtp_advance=*/4);
+    BlockIds              async_blocks;
+    ASSERT_TRUE(async_group.malloc(async_blocks, 501, false, 0));
+    ASSERT_EQ(validBlockCount(async_blocks.blocks()), 2u);
+    EXPECT_EQ(
+        async_group.estimatePeakNeedBlocks(501, async_blocks.blocks(), /*remaining_tokens=*/2, /*reserve_step=*/9, false),
+        1);
+    EXPECT_EQ(
+        async_group.estimateInitialBatchPeakNeedBlocks(501, 501, /*remaining_tokens=*/2, /*reserve_step=*/9, false, 1),
+        3);
+
+    async_group.unreference(async_blocks.blocks());
+    EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+}
+
+TEST_F(DeviceSWACacheManagerTest, PrefillAndMallocHandleExtremeTailAndReserveWithoutOverflow) {
+    auto spec                  = makeDsv4StateSpec(1);
+    auto policy                = makePolicy(false);
+    policy.active_tail_blocks  = std::numeric_limits<uint32_t>::max();
+    policy.sliding_window_size = 1;
+    DeviceSWACacheManager group({}, spec, block_pool_, 0, policy, 2, /*max_mtp_advance=*/0);
+
+    // UINT32_MAX active_tail_blocks must normalize cleanly to INT_MAX instead of wrapping to -1.
+    BlockIds prefill_blocks;
+    ASSERT_TRUE(group.malloc(prefill_blocks, 3, false, 0));
+    EXPECT_EQ(validBlockCount(prefill_blocks.blocks()), 3u);
+    group.unreference(prefill_blocks.blocks());
+    EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+
+    // Extreme reserve_step causing total_slots > INT_MAX must return false cleanly in mallocForDecode
+    // and return INT_MAX immediately in both peak estimators without OOM or signed overflow.
+    BlockIds decode_blocks;
+    ASSERT_TRUE(group.malloc(decode_blocks, 2, false, 0));
+    EXPECT_FALSE(group.mallocForDecode(decode_blocks, 2, false, 2147483646));
+    EXPECT_EQ(group.estimatePeakNeedBlocks(2, decode_blocks.blocks(), /*remaining_tokens=*/1, 2147483646, false),
+              std::numeric_limits<int>::max());
+    EXPECT_EQ(group.estimateInitialBatchPeakNeedBlocks(2, 2, /*remaining_tokens=*/1, 2147483646, false, 1),
+              std::numeric_limits<int>::max());
+    group.unreference(decode_blocks.blocks());
+    EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+
+    // Extreme reserve_step within INT_MAX slot range (B=2, seq_len=2, 1 existing block, reserve=2147483646 -> ~1.07e9
+    // reserve slots) must fail fast against pool capacity arithmetically without hanging or mutating blocks.
+    auto small_spec                  = makeDsv4StateSpec(2);
+    auto small_policy                = makePolicy(false);
+    small_policy.active_tail_blocks  = 2;
+    small_policy.sliding_window_size = 2;
+    DeviceSWACacheManager small_group({}, small_spec, block_pool_, 0, small_policy, 2, /*max_mtp_advance=*/0);
+    BlockIds              extreme_blocks;
+    ASSERT_TRUE(small_group.malloc(extreme_blocks, 2, false, 0));
+    ASSERT_EQ(extreme_blocks.blocksNum(), 1u);
+    EXPECT_FALSE(small_group.mallocForDecode(extreme_blocks, 2, false, 2147483646));
+    EXPECT_EQ(extreme_blocks.blocksNum(), 1u);
+    EXPECT_EQ(validBlockCount(extreme_blocks.blocks()), 1u);
+
+    // Extreme async MTP advance (715827882) with reserve_step=2147483646 (~1.79e9 retained slots) must finish
+    // in O(1) via direct pre-window jump instead of stepping 1 slot per iteration.
+    DeviceSWACacheManager extreme_horizon_group({}, small_spec, block_pool_, 0, small_policy, 2, /*max_mtp_advance=*/715827882);
+    EXPECT_EQ(extreme_horizon_group.estimateInitialBatchPeakNeedBlocks(2, 2, /*remaining_tokens=*/1, 2147483646, false, 1),
+              1789569707);
+    EXPECT_EQ(extreme_horizon_group.estimatePeakNeedBlocks(2, extreme_blocks.blocks(), /*remaining_tokens=*/1, 2147483646, false),
+              1789569706);
+    EXPECT_EQ(extreme_horizon_group.estimateInitialBatchPeakNeedBlocks(2, 2, /*remaining_tokens=*/5, 2147483646, false, 1),
+              1789569709);
+    EXPECT_EQ(extreme_horizon_group.estimatePeakNeedBlocks(2, extreme_blocks.blocks(), /*remaining_tokens=*/5, 2147483646, false),
+              1789569708);
+
+    small_group.unreference(extreme_blocks.blocks());
+    EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+
+    // uint32_t block spans > INT_MAX (e.g. 2^31) must remain positive in int64_t calculations.
+    auto large_spec                = std::make_shared<MHAKVCacheSpec>();
+    large_spec->seq_size_per_block = static_cast<uint32_t>(std::numeric_limits<int>::max()) + 1u;
+    auto large_policy              = makePolicy(false);
+    DeviceSWACacheManager large_group({}, large_spec, block_pool_, 0, large_policy, 2, /*max_mtp_advance=*/0);
+    EXPECT_EQ(large_group.needBlocksNum(2, 0, 0), 1);
+    BlockIds large_blocks;
+    ASSERT_TRUE(large_group.malloc(large_blocks, 2, false, 0));
+    EXPECT_EQ(validBlockCount(large_blocks.blocks()), 1u);
+    large_group.unreference(large_blocks.blocks());
+    EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+}
+
 }  // namespace test
 }  // namespace rtp_llm
 

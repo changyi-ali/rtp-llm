@@ -314,8 +314,7 @@ void GenerateStateMachine::releaseResource() {
     // Bookkeeping, a submitting frame, or UNKNOWN GPU last use can still own
     // these pages. Share the public release path's guard, not just its count.
     GenerateStream* stream = stream_cache_resource_->stream();
-    if (stream != nullptr && stream->hasOutstandingResourceUseWithoutLock()) {
-        stream->markDeferredRelease();
+    if (stream != nullptr && stream->tryDeferReleaseWithoutLock()) {
         return;
     }
     stream_cache_resource_->releaseResource();

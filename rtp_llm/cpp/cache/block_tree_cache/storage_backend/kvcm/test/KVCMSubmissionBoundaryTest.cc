@@ -1738,7 +1738,7 @@ TEST_F(KVCMSubmissionBoundaryTest, DecodeWriteQuarantineTripsCircuitBreakerBefor
         EXPECT_FALSE(backend->canStartDecodePublication(resource));
         EXPECT_EQ(backend->reserveDecodePublication(64), nullptr);
         EXPECT_TRUE(backend->impl_->planCompletedDecode(resource, 16).empty());
-        EXPECT_TRUE(backend->captureCompletedDecode(resource, 16, true));
+        EXPECT_TRUE(backend->captureCompletedDecodeForTest(resource, 16, true));
         EXPECT_EQ(starts.load(), 1);
     });
 }

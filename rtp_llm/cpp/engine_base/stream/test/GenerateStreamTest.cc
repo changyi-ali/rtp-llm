@@ -350,7 +350,7 @@ TEST_F(GenerateStreamTest, PublishedVerifiedDraftCountPrecedesTerminalWindowClip
     EXPECT_EQ(output.value().generate_outputs[0].aux_info.speculative_verified_draft_tokens, 5);
 }
 
-TEST_F(GenerateStreamTest, SpeculativeEndpointBookkeepingIsDecodeOnly) {
+TEST_F(GenerateStreamTest, SpeculativeReleaseComputedEndIsDecodeAndDoneOnly) {
     for (const bool enabled : {false, true}) {
         autil::EnvGuard publish("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", enabled ? "1" : "0");
         ::rtp_llm::test::withDecodePublicationStartup([&] {
@@ -359,31 +359,32 @@ TEST_F(GenerateStreamTest, SpeculativeEndpointBookkeepingIsDecodeOnly) {
                 ResourceContext context;
                 context.role_type = role;
                 auto stream = GenerateStreamBuilder().createContextStream({1, 2, 3}, nullptr, context);
-                stream->generateConfig()->max_new_tokens = 16;
+                stream->generateConfig()->max_new_tokens = 2;
                 stream->generate_status_->status.store(StreamState::RUNNING);
                 auto buffer = std::make_shared<SpeculativeExecutorStreamOutput>();
                 buffer->tokens = torch::zeros({1, 1}, torch::kInt32);
                 stream->setSPOutputBuffer(buffer);
-                auto stale = std::make_shared<DecodeEndpoint>(); stale->end = 4096;
-                auto accepted = std::make_shared<DecodeEndpoint>(); accepted->end = 2;
-                auto& resource = stream->kvCacheMutable();
-                // A sentinel makes accidental P bookkeeping observable; no
-                // actual P capture or publication is introduced by the test.
-                resource.decode_endpoint = stale;
-                resource.decode_provisional_endpoints = {nullptr, accepted};
-                StreamSpecUpdateInfo update{torch::tensor({{17}}, torch::kInt32), 1, -1, {}, {}};
-                stream->specUpdate(update);
+                stream->kvCacheMutable().decode_publication_unit = 2;
+                StreamSpecUpdateInfo step1{torch::tensor({{17}}, torch::kInt32), 1, -1, {}, {}};
+                stream->specUpdate(step1);
                 ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
                 EXPECT_EQ(stream->outputTokenLen(), 1);
                 EXPECT_FALSE(stream->hasEvent(StreamEvents::GenerateDone));
+                EXPECT_FALSE(stream->kvCache().decode_release_computed_end.has_value());
+                EXPECT_EQ(stream->kvCache().decode_endpoint, nullptr);
+
+                StreamSpecUpdateInfo step2{torch::tensor({{18}}, torch::kInt32), 1, -1, {}, {}};
+                stream->specUpdate(step2);
+                ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+                EXPECT_EQ(stream->outputTokenLen(), 2);
+                EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
                 if (enabled && role == RoleType::DECODE) {
-                    EXPECT_EQ(resource.decode_endpoint, accepted);
-                    EXPECT_TRUE(resource.decode_provisional_endpoints.empty());
+                    ASSERT_TRUE(stream->kvCache().decode_release_computed_end.has_value());
+                    EXPECT_EQ(*stream->kvCache().decode_release_computed_end, 4u);
                 } else {
-                    EXPECT_EQ(resource.decode_endpoint, stale);
-                    ASSERT_EQ(resource.decode_provisional_endpoints.size(), 2u);
-                    EXPECT_EQ(resource.decode_provisional_endpoints.back(), accepted);
+                    EXPECT_FALSE(stream->kvCache().decode_release_computed_end.has_value());
                 }
+                EXPECT_EQ(stream->kvCache().decode_endpoint, nullptr);
             }
         });
     }
@@ -425,13 +426,7 @@ TEST_F(GenerateStreamTest, TerminalPublicationRespectsStopsWithoutChangingGenera
                 stream->setSPOutputBuffer(output);
 
                 auto& resource = stream->kvCacheMutable();
-                resource.dspark_decode_publication_unit = unit;
-                auto earlier = std::make_shared<DecodeEndpoint>();
-                earlier->end = 2;
-                resource.decode_endpoint = earlier;
-                auto candidate = std::make_shared<DecodeEndpoint>();
-                candidate->end = 4;
-                if (!unit) stream->setDecodePublicationCandidates({candidate});
+                resource.decode_publication_unit = unit;
 
                 StreamSpecUpdateInfo completion{torch::tensor(test.tokens, torch::kInt32).unsqueeze(0), 3, -1, {}, {}};
                 stream->specUpdate(completion);
@@ -440,23 +435,22 @@ TEST_F(GenerateStreamTest, TerminalPublicationRespectsStopsWithoutChangingGenera
                 EXPECT_EQ(stream->seqLength(), 6); // Preserve the existing maxlen output for both toggle states.
                 if (unit) {
                     const size_t expected_end = 2u + test.publication_packet_end;
-                    ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
-                    EXPECT_EQ(*resource.dspark_release_computed_end, expected_end);
-                    EXPECT_TRUE(resource.dspark_release_linear_state_invalid);
+                    ASSERT_TRUE(resource.decode_release_computed_end.has_value());
+                    EXPECT_EQ(*resource.decode_release_computed_end, expected_end);
+                    EXPECT_TRUE(resource.decode_release_linear_state_invalid);
                     // The sync-device path can replace the entire next-round
                     // state after dispatch. A stale round may also finish.
                     stream->setMtpAsyncDeviceState({});
                     StreamSpecUpdateInfo late{torch::tensor({{20}}, torch::kInt32), 1, -1, {}, {}};
                     stream->specUpdate(late);
-                    EXPECT_EQ(*resource.dspark_release_computed_end, expected_end);
-                    EXPECT_TRUE(resource.dspark_release_linear_state_invalid);
-                    EXPECT_EQ(resource.decode_endpoint, earlier); // No capture or publication from bookkeeping.
-                    EXPECT_FALSE(resource.decodeCompletionSubmitted());
+                    EXPECT_EQ(*resource.decode_release_computed_end, expected_end);
+                    EXPECT_TRUE(resource.decode_release_linear_state_invalid);
+                    EXPECT_FALSE(resource.decode_endpoint); // Publication happens only at query release.
                 } else {
-                    EXPECT_EQ(resource.decode_endpoint, test.publication_packet_end == 1 ? earlier : candidate);
+                    EXPECT_FALSE(resource.decode_release_computed_end.has_value());
+                    EXPECT_FALSE(resource.decode_endpoint);
                 }
-                EXPECT_TRUE(resource.decode_provisional_endpoints.empty());
-                EXPECT_FALSE(resource.dspark_release_provenance_lost);
+                EXPECT_FALSE(resource.decode_release_provenance_lost);
             }
         }
     });
@@ -494,7 +488,7 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             stream->setSPOutputBuffer(output);
 
             auto& resource = stream->kvCacheMutable();
-            resource.dspark_decode_publication_unit = 4;
+            resource.decode_publication_unit = 4;
             ASSERT_GE(resource.blocks(0, "linear").size(), 2u);
             const auto s4_block = resource.blocks(0, "linear")[1];
             ASSERT_GT(s4_block, 0);
@@ -505,12 +499,12 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             ASSERT_FALSE(stream->hasError());
             EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
             EXPECT_EQ(stream->seqLength(), 5);
-            ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
-            EXPECT_EQ(*resource.dspark_release_computed_end, 4u);
-            EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
+            ASSERT_TRUE(resource.decode_release_computed_end.has_value());
+            EXPECT_EQ(*resource.decode_release_computed_end, 4u);
+            EXPECT_FALSE(resource.decode_release_linear_state_invalid);
             EXPECT_EQ(resource.blocks(0, "linear")[0], s4_block);
 
-            auto endpoint = manager->retainReleasedDSparkPages(resource);
+            auto endpoint = manager->retainReleasedDecodePages(resource);
             ASSERT_TRUE(endpoint);
             EXPECT_EQ(endpoint->end, 4u);
             EXPECT_EQ(endpoint->blocks.at("linear"), (BlockIndicesType{s4_block}));
@@ -519,7 +513,7 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
         }
 
         // 2. When a speculative step overflows seq_size_per_block, LINEAR state is marked invalid
-        // and omitted by retainReleasedDSparkPages while keeping the FULL prefix.
+        // and omitted by retainReleasedDecodePages while keeping the FULL prefix.
         {
             auto hybrid_config = test::makeSimpleHybridMhaCacheConfig(
                 /*layer_num=*/4, /*block_num=*/16, /*tokens_per_block=*/2, rtp_llm::DataType::TYPE_INT8);
@@ -547,7 +541,7 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             stream->setSPOutputBuffer(output);
 
             auto& resource = stream->kvCacheMutable();
-            resource.dspark_decode_publication_unit = 2;
+            resource.decode_publication_unit = 2;
 
             StreamSpecUpdateInfo completion{
                 torch::tensor(std::vector<int>{17, 18, 19}, torch::kInt32).unsqueeze(0), 3, -1, {}, {}};
@@ -555,11 +549,11 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             ASSERT_FALSE(stream->hasError());
             EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
             EXPECT_EQ(stream->seqLength(), 5);
-            ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
-            EXPECT_EQ(*resource.dspark_release_computed_end, 4u);
-            EXPECT_TRUE(resource.dspark_release_linear_state_invalid);
+            ASSERT_TRUE(resource.decode_release_computed_end.has_value());
+            EXPECT_EQ(*resource.decode_release_computed_end, 4u);
+            EXPECT_TRUE(resource.decode_release_linear_state_invalid);
 
-            auto endpoint = manager->retainReleasedDSparkPages(resource);
+            auto endpoint = manager->retainReleasedDecodePages(resource);
             ASSERT_TRUE(endpoint);
             EXPECT_EQ(endpoint->end, 4u);
             EXPECT_EQ(endpoint->blocks.at("linear"), (BlockIndicesType(2, NULL_BLOCK_IDX)));
@@ -596,7 +590,7 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             stream->setSPOutputBuffer(output);
 
             auto& resource = stream->kvCacheMutable();
-            resource.dspark_decode_publication_unit = 2;
+            resource.decode_publication_unit = 2;
 
             // GPU accepted 4 tokens (> seq_size_per_block=2), while host clips to 2, 1, or 0.
             StreamSpecUpdateInfo completion{
@@ -605,10 +599,10 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             ASSERT_FALSE(stream->hasError());
             EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
             EXPECT_EQ(stream->seqLength(), 3 + max_new_tokens);
-            EXPECT_TRUE(resource.dspark_release_linear_state_invalid);
+            EXPECT_TRUE(resource.decode_release_linear_state_invalid);
             if (max_new_tokens >= 1) {
-                ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
-                auto endpoint = manager->retainReleasedDSparkPages(resource);
+                ASSERT_TRUE(resource.decode_release_computed_end.has_value());
+                auto endpoint = manager->retainReleasedDecodePages(resource);
                 ASSERT_TRUE(endpoint);
                 EXPECT_EQ(endpoint->blocks.at("linear"),
                           (BlockIndicesType(endpoint->end / 2, NULL_BLOCK_IDX)));
@@ -644,7 +638,7 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             stream->setSPOutputBuffer(output);
 
             auto& resource = stream->kvCacheMutable();
-            resource.dspark_decode_publication_unit = 4;
+            resource.decode_publication_unit = 4;
             ASSERT_GE(resource.blocks(0, "linear").size(), 2u);
             const auto s4_block = resource.blocks(0, "linear")[1];
             ASSERT_GT(s4_block, 0);
@@ -655,11 +649,11 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             ASSERT_FALSE(stream->hasError());
             EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
             EXPECT_EQ(stream->seqLength(), 5);
-            ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
-            EXPECT_EQ(*resource.dspark_release_computed_end, 4u);
-            EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
+            ASSERT_TRUE(resource.decode_release_computed_end.has_value());
+            EXPECT_EQ(*resource.decode_release_computed_end, 4u);
+            EXPECT_FALSE(resource.decode_release_linear_state_invalid);
 
-            auto endpoint = manager->retainReleasedDSparkPages(resource);
+            auto endpoint = manager->retainReleasedDecodePages(resource);
             ASSERT_TRUE(endpoint);
             EXPECT_EQ(endpoint->end, 4u);
             EXPECT_EQ(endpoint->blocks.at("linear"), (BlockIndicesType{s4_block}));
@@ -667,7 +661,7 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             stream->releaseResource();
         }
 
-        // 2d. Late force_update_info after dspark_release_computed_end is locked invalidates LINEAR
+        // 2d. Late force_update_info after decode_release_computed_end is locked invalidates LINEAR
         // if it swaps the frozen LINEAR block table.
         {
             auto hybrid_config = test::makeSimpleHybridMhaCacheConfig(
@@ -696,21 +690,21 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             stream->setSPOutputBuffer(output);
 
             auto& resource = stream->kvCacheMutable();
-            resource.dspark_decode_publication_unit = 4;
+            resource.decode_publication_unit = 4;
 
             StreamSpecUpdateInfo completion{
                 torch::tensor(std::vector<int>{17, 18, 19}, torch::kInt32).unsqueeze(0), 3, -1, {}, {}};
             stream->specUpdate(completion);
-            ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
-            EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
+            ASSERT_TRUE(resource.decode_release_computed_end.has_value());
+            EXPECT_FALSE(resource.decode_release_linear_state_invalid);
 
             StreamSpecUpdateInfo forced_late{
                 torch::tensor(std::vector<int>{20, 21}, torch::kInt32).unsqueeze(0), 2, -1, {}, {}};
             forced_late.force_update_info = true;
             stream->specUpdate(forced_late);
-            EXPECT_TRUE(resource.dspark_release_linear_state_invalid);
+            EXPECT_TRUE(resource.decode_release_linear_state_invalid);
 
-            auto endpoint = manager->retainReleasedDSparkPages(resource);
+            auto endpoint = manager->retainReleasedDecodePages(resource);
             ASSERT_TRUE(endpoint);
             EXPECT_EQ(endpoint->blocks.at("linear"), (BlockIndicesType{NULL_BLOCK_IDX}));
             endpoint.reset();
@@ -745,7 +739,7 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             stream->setSPOutputBuffer(output);
 
             auto& resource = stream->kvCacheMutable();
-            resource.dspark_decode_publication_unit = 1;
+            resource.decode_publication_unit = 1;
             ASSERT_GE(resource.blocks(0, "linear").size(), 3u);
             const auto s3_block = resource.blocks(0, "linear")[2];
             ASSERT_GT(s3_block, 0);
@@ -756,9 +750,9 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
             ASSERT_FALSE(stream->hasError());
             EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
             EXPECT_EQ(stream->seqLength(), 4);
-            ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
-            EXPECT_EQ(*resource.dspark_release_computed_end, 3u);
-            EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
+            ASSERT_TRUE(resource.decode_release_computed_end.has_value());
+            EXPECT_EQ(*resource.decode_release_computed_end, 3u);
+            EXPECT_FALSE(resource.decode_release_linear_state_invalid);
             EXPECT_EQ(resource.blocks(0, "linear")[2], s3_block);
 
             // Forced updates on 1-token identity blocks keep swaps as identities and preserve state.
@@ -766,11 +760,11 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
                 torch::tensor(std::vector<int>{20, 21}, torch::kInt32).unsqueeze(0), 2, -1, {}, {}};
             forced_late.force_update_info = true;
             stream->specUpdate(forced_late);
-            EXPECT_EQ(*resource.dspark_release_computed_end, 3u);
-            EXPECT_FALSE(resource.dspark_release_linear_state_invalid);
+            EXPECT_EQ(*resource.decode_release_computed_end, 3u);
+            EXPECT_FALSE(resource.decode_release_linear_state_invalid);
             EXPECT_EQ(resource.blocks(0, "linear")[2], s3_block);
 
-            auto endpoint = manager->retainReleasedDSparkPages(resource);
+            auto endpoint = manager->retainReleasedDecodePages(resource);
             ASSERT_TRUE(endpoint);
             EXPECT_EQ(endpoint->end, 3u);
             ASSERT_EQ(endpoint->blocks.at("linear").size(), 3u);
@@ -781,52 +775,7 @@ TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensAllowsValidLinearReleas
     });
 }
 
-TEST_F(GenerateStreamTest, SpecUpdateKeepsOnlyLatestConfirmedEndpoint) {
-    autil::EnvGuard publish("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
-    ::rtp_llm::test::withDecodePublicationStartup([&] {
-        ResourceContext context; context.role_type = RoleType::DECODE;
-        auto stream = GenerateStreamBuilder().createContextStream({1, 2, 3}, nullptr, context);
-        stream->generateConfig()->max_new_tokens = 16;
-        stream->generate_status_->status.store(StreamState::RUNNING);
-        auto output = std::make_shared<SpeculativeExecutorStreamOutput>();
-        output->tokens = torch::zeros({1, 1}, torch::kInt32); stream->setSPOutputBuffer(output);
-        auto current = std::make_shared<DecodeEndpoint>(); current->end = 3;
-        auto later = std::make_shared<DecodeEndpoint>(); later->end = 4;
-        std::weak_ptr<const DecodeEndpoint> rejected = later;
-        stream->setDecodePublicationCandidates({current, later});
-        later.reset();
-        auto& resource = stream->kvCacheMutable();
-        EXPECT_FALSE(resource.decode_endpoint); // Capture alone is never readable promotion.
-        stream->specUpdate({torch::tensor({{17}}, torch::kInt32), 1, -1, {}, {}});
-        ASSERT_FALSE(stream->hasError());
-        EXPECT_EQ(resource.decode_endpoint, current);
-        EXPECT_TRUE(resource.decode_provisional_endpoints.empty());
-        EXPECT_TRUE(rejected.expired()); // A later round must capture its own writer's pages.
-        std::weak_ptr<const DecodeEndpoint> replaced = current;
-        current.reset();
-        later = std::make_shared<DecodeEndpoint>();
-        later->end = 4;
-        stream->setDecodePublicationCandidates({later});
-        stream->specUpdate({torch::tensor({{18}}, torch::kInt32), 1, -1, {}, {}});
-        ASSERT_FALSE(stream->hasError());
-        EXPECT_EQ(resource.decode_endpoint, later);
-        EXPECT_TRUE(resource.decode_provisional_endpoints.empty());
-        EXPECT_TRUE(replaced.expired());
-        EXPECT_FALSE(resource.decodeCompletionSubmitted());
-        auto clipped = std::make_shared<DecodeEndpoint>(); clipped->end = 6;
-        stream->setDecodePublicationCandidates({clipped});
-        stream->generateConfig()->max_new_tokens = 3;
-        stream->specUpdate({torch::tensor({{19}}, torch::kInt32), 1, -1, {}, {}});
-        ASSERT_FALSE(stream->hasError());
-        EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
-        EXPECT_EQ(resource.decode_endpoint, later);
-        EXPECT_TRUE(resource.decode_provisional_endpoints.empty()); // Uncomputed H=6 was discarded.
-        // This checks the promotion boundary; real draft-event ordering is
-        // checked by the native executor path and the model trace separately.
-    });
-}
-
-TEST_F(GenerateStreamTest, OrdinaryDecodeReplacesThePreviousCompleteEndpoint) {
+TEST_F(GenerateStreamTest, OrdinaryDecodeRecordsComputedEndOnlyOnGenerateDone) {
     autil::EnvGuard publish("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
     test::withDecodePublicationStartup([&] {
         auto builder = GenerateStreamBuilder();
@@ -836,50 +785,28 @@ TEST_F(GenerateStreamTest, OrdinaryDecodeReplacesThePreviousCompleteEndpoint) {
         context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
         ASSERT_TRUE(context.cache_manager->init());
         auto stream = builder.createContextStream({1, 2, 3}, nullptr, context);
-        stream->generateConfig()->max_new_tokens = 16;
+        stream->generateConfig()->max_new_tokens = 6;
         stream->setReserveStep(1);
         ASSERT_TRUE(stream->initKVBlock().ok());
         stream->setIsContextStream(false);
         stream->generate_status_->status.store(StreamState::RUNNING);
-        std::weak_ptr<const DecodeEndpoint> first;
-        std::shared_ptr<const DecodeEndpoint::PageHold> first_full_page;
+        ASSERT_TRUE(stream->beginExecutionStep(context.cache_manager->decodePublicationUnit(/*allow_linear=*/true)));
+        stream->endExecutionStep();
+        EXPECT_EQ(stream->kvCache().decode_start, 2u);
         for (int step = 0; step < 5; ++step) {
             ASSERT_TRUE(stream->incrKVBlock().ok());
             stream->update({torch::tensor({{17 + step}}, torch::kInt32), 1});
             ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
             EXPECT_FALSE(stream->hasEvent(StreamEvents::GenerateDone));
-            EXPECT_FALSE(stream->kvCache().decodeCompletionSubmitted());
-            const auto& endpoint = stream->kvCache().decode_endpoint;
-            if (endpoint && endpoint->end == 4 && !first_full_page) {
-                first = endpoint;
-                first_full_page = endpoint->pages.at("default").front();
-            }
+            EXPECT_FALSE(stream->kvCache().decode_endpoint);
+            EXPECT_FALSE(stream->kvCache().decode_release_computed_end.has_value());
         }
-        const auto& last = stream->kvCache().decode_endpoint;
-        ASSERT_TRUE(last);
-        ASSERT_TRUE(first_full_page);
-        EXPECT_TRUE(first.expired());
-        EXPECT_EQ(last->end, 6u); // The emitted token at seqLength()-1 has no KV yet.
-        EXPECT_EQ(first_full_page, last->pages.at("default").front());
+        ASSERT_TRUE(stream->incrKVBlock().ok());
+        stream->update({torch::tensor({{22}}, torch::kInt32), 1});
+        ASSERT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
+        EXPECT_EQ(stream->kvCache().decode_release_computed_end, std::optional<size_t>{8u});
+        EXPECT_FALSE(stream->kvCache().decode_endpoint);
     });
-}
-
-TEST_F(GenerateStreamTest, LatestDecodeEndpointExposesOnlyAConfirmedSnapshot) {
-    auto stream = GenerateStreamBuilder().createContextStream({1, 2, 3});
-    auto selected = std::make_shared<DecodeEndpoint>(); selected->end = 4;
-    auto pending = std::make_shared<DecodeEndpoint>(); pending->end = 12;
-    auto& resource = stream->kvCacheMutable();
-    resource.decode_endpoint = selected;
-    resource.decode_provisional_endpoints = {pending};
-    auto snapshot = stream->latestDecodePublicationEndpoint();
-    EXPECT_EQ(snapshot, selected);
-    std::weak_ptr<const DecodeEndpoint> lifetime = selected;
-    resource.decode_endpoint.reset();
-    selected.reset();
-    EXPECT_FALSE(lifetime.expired());
-    snapshot.reset();
-    EXPECT_TRUE(lifetime.expired());
-    EXPECT_FALSE(stream->latestDecodePublicationEndpoint());
 }
 
 TEST_F(GenerateStreamTest, generationPrefillCudaGraphReplayStatusIsReturnedInAuxInfo) {
@@ -2496,13 +2423,13 @@ TEST_F(GenerateStreamTest, logprobsAcceptDefaultSingleSequenceSentinel) {
     }
 }
 
-TEST(DecodePublicationSubmission, SourceGateDoesNotPretendBookkeepingIsPending) {
+TEST(ExecutionStepGuard, SourceGateDoesNotPretendBookkeepingIsPending) {
     auto stream = GenerateStreamBuilder().createContextStream({1, 2, 3});
-    ASSERT_TRUE(stream->beginDecodePublicationSubmission());
+    ASSERT_TRUE(stream->beginExecutionStep());
     EXPECT_FALSE(stream->hasPendingAsyncBookkeeping());
     stream->incPendingAsyncBookkeeping();
     stream->markDeferredRelease();
-    stream->endDecodePublicationSubmission();
+    stream->endExecutionStep();
     EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
     EXPECT_TRUE(stream->isDeferredReleasePending());
     stream->decPendingAsyncBookkeepingAndMaybeRelease();
@@ -2510,21 +2437,21 @@ TEST(DecodePublicationSubmission, SourceGateDoesNotPretendBookkeepingIsPending) 
     EXPECT_FALSE(stream->isDeferredReleasePending());
 }
 
-TEST(DecodePublicationSubmission, CopiedStreamRetainsOriginalSubmissionClaim) {
+TEST(ExecutionStepGuard, CopiedStreamRetainsOriginalStepClaim) {
     auto stream = GenerateStreamBuilder().createContextStream({1, 2, 3});
-    ASSERT_TRUE(stream->beginDecodePublicationSubmission());
+    ASSERT_TRUE(stream->beginExecutionStep());
     auto copied = std::make_shared<NormalGenerateStream>(*stream);
     copied->releaseResource();
     EXPECT_TRUE(stream->isDeferredReleasePending());
-    EXPECT_FALSE(copied->hasPendingAsyncBookkeeping()); // Submission is distinct from worker bookkeeping.
-    stream->endDecodePublicationSubmission();
+    EXPECT_FALSE(copied->hasPendingAsyncBookkeeping()); // Execution step is distinct from worker bookkeeping.
+    stream->endExecutionStep();
     EXPECT_FALSE(copied->isDeferredReleasePending());
 }
 
-TEST(DecodePublicationSubmission, ReleaseDefersInsteadOfWaitingForUnlaunchedWorker) {
+TEST(ExecutionStepGuard, ReleaseDefersInsteadOfWaitingForUnlaunchedWorker) {
     auto stream = GenerateStreamBuilder().createContextStream({1, 2, 3});
     stream->incPendingAsyncBookkeeping(); // Previous worker is still running.
-    ASSERT_TRUE(stream->beginDecodePublicationSubmission()); // Next launch can be joining it.
+    ASSERT_TRUE(stream->beginExecutionStep()); // Next launch can be joining it.
     auto released = std::async(std::launch::async, [stream] { stream->releaseResource(); });
     const auto status = released.wait_for(std::chrono::seconds(1));
     // Always unblock/collect even if the nonblocking contract regresses.
@@ -2532,7 +2459,7 @@ TEST(DecodePublicationSubmission, ReleaseDefersInsteadOfWaitingForUnlaunchedWork
     released.get();
     EXPECT_EQ(status, std::future_status::ready);
     EXPECT_TRUE(stream->isDeferredReleasePending());
-    stream->endDecodePublicationSubmission();
+    stream->endExecutionStep();
     if (status == std::future_status::ready) stream->decPendingAsyncBookkeepingAndMaybeRelease();
     EXPECT_FALSE(stream->isDeferredReleasePending());
 }

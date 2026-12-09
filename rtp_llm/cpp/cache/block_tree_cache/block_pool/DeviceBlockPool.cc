@@ -233,7 +233,7 @@ void DeviceBlockPool::decRef(BlockIdxType block, DeviceBlockRefType ref_type) {
     decRef(BlockIdList{block}, ref_type);
 }
 
-void DeviceBlockPool::decRef(const BlockIdList& blocks, DeviceBlockRefType ref_type) {
+void DeviceBlockPool::decRef(const BlockIdList& blocks, DeviceBlockRefType ref_type, bool* committed) {
     const size_t type_index = static_cast<size_t>(ref_type);
     mutateAllocatedBlocks(
         blocks,
@@ -244,7 +244,8 @@ void DeviceBlockPool::decRef(const BlockIdList& blocks, DeviceBlockRefType ref_t
                                     poolName().c_str(),
                                     type_index);
         },
-        [this, type_index](BlockIdxType block) { decRefNoLock(block, type_index); });
+        [this, type_index](BlockIdxType block) { decRefNoLock(block, type_index); },
+        committed);
 }
 
 void DeviceBlockPool::decRefNoLock(BlockIdxType block, size_t type_index) {
@@ -287,9 +288,13 @@ bool DeviceBlockPool::releaseDeferredRequestReferences(const BlockIdList& blocks
 bool DeviceBlockPool::tryReplaceRequestReferences(const std::vector<RequestReferenceUpdate>& reference_updates,
                                                   int                                        replacement_count,
                                                   BlockIndicesType&                          replacements,
-                                                  int&                                       required_free_blocks) {
+                                                  int&                                       required_free_blocks,
+                                                  bool*                                      committed) {
     replacements.clear();
     required_free_blocks = 0;
+    if (committed) {
+        *committed = false;
+    }
     RTP_LLM_CHECK(replacement_count >= 0);
 
     std::vector<RequestReferenceUpdate>      changes;
@@ -379,6 +384,9 @@ bool DeviceBlockPool::tryReplaceRequestReferences(const std::vector<RequestRefer
             updateActiveBlocksNumNoLock(block, was_active);
         }
         capacity_increased |= availableFreeBlocksNoLock() > free_before;
+        if (committed) {
+            *committed = true;
+        }
     }
     // Tree callbacks acquire their own locks and must run outside the pool lock.
     if (capacity_increased && notify) {

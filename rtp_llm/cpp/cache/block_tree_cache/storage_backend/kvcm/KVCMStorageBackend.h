@@ -76,9 +76,10 @@ public:
     // records. It never queries completion or releases frozen references.
     std::vector<std::shared_ptr<FrozenTask>> frozenTasks() const;
 
-    // Optional EOS publication; true means handled/skipped, not committed.
+    // Test-only synchronous-or-direct EOS publication entry point; production
+    // exclusively uses single-owner query release (enqueueCompletedDecode).
     bool
-    captureCompletedDecode(const BatchKVCacheResource& resource, size_t computed_end, bool finished = true) override;
+    captureCompletedDecodeForTest(const BatchKVCacheResource& resource, size_t computed_end, bool finished = true);
     bool enqueueCompletedDecode(const BatchKVCacheResource& resource, size_t computed_end,
                                 DecodePublicationPrepare prepare_source) override;
     std::shared_ptr<StorageCompletionAdmission> reserveDecodePublication(size_t bytes) override;

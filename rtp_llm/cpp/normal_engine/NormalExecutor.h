@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/engine_base/Executor.h"
 #include "rtp_llm/cpp/engine_base/EngineInitParams.h"
 #include "rtp_llm/cpp/engine_base/ProposeModelEngineInitParams.h"
+#include "rtp_llm/cpp/engine_base/stream/ResourceContext.h"
 #include "rtp_llm/cpp/normal_engine/AsyncRunner.h"
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
@@ -106,6 +107,9 @@ private:
     int                   tp_rank_             = 0;
     ParallelismConfig     parallelism_config_;
     RoleType              role_type_ = RoleType::PDFUSION;
+    ModelConfig           model_config_;
+    RuntimeConfig         runtime_config_;
+    ResourceContext       fake_resource_context_;
     std::function<void()> profile_step_start_;
     std::function<void()> profile_step_finish_;
 

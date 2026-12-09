@@ -200,4 +200,21 @@ TEST_F(AsyncRunnerTest, LaunchSyncInterleavedStress) {
     }
 }
 
+TEST_F(AsyncRunnerTest, WaitForHostCompletionReturnsExceptionWithoutThrowing) {
+    auto        stream = makeStream();
+    AsyncRunner runner(stream);
+
+    runner.launch([] { throw std::runtime_error("async failure"); });
+    std::exception_ptr err;
+    EXPECT_NO_THROW(err = runner.waitForHostCompletion());
+    ASSERT_NE(err, nullptr);
+    EXPECT_THROW(std::rethrow_exception(err), std::runtime_error);
+    EXPECT_EQ(runner.waitForHostCompletion(), nullptr);
+
+    std::atomic<int> counter{0};
+    runner.launch([&counter] { counter.fetch_add(1); });
+    runner.sync(currentStream());
+    EXPECT_EQ(counter.load(), 1);
+}
+
 }  // namespace rtp_llm
