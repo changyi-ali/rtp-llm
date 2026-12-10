@@ -233,7 +233,7 @@ public:
     }
 
     std::vector<CacheBlockOrigin> match_origins;
-    CacheKeysType refreshed_keys;
+    std::vector<CacheBlockOrigin> written_origins;
 
     size_t matchCalls() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -257,14 +257,6 @@ protected:
         return {request.handles.size(), std::move(meta)};
     }
 
-    bool supportsPrefillCompletion() const noexcept override { return true; }
-    bool completePrefillImpl(const CacheKeysType& keys, std::optional<int64_t>,
-                             StorageBackendExecutor::Clock::time_point) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        refreshed_keys.insert(refreshed_keys.end(), keys.begin(), keys.end());
-        return true;
-    }
-
     void readImpl(const StorageRequest&, const std::shared_ptr<StorageBackendMatchMeta>&) override {
         std::unique_lock<std::mutex> lock(mutex_);
         ++read_calls_;
@@ -285,6 +277,7 @@ protected:
         ++write_calls_;
         written_keys_ += request.handles.size();
         written_key_values_.insert(written_key_values_.end(), request.keys->begin(), request.keys->end());
+        written_origins.insert(written_origins.end(), request.block_origins.begin(), request.block_origins.end());
     }
 
 private:
@@ -1675,26 +1668,32 @@ TEST_F(StreamCacheResourceTest, CacheReuseMetricsReportWithoutCacheManager) {
     EXPECT_EQ(metrics.stream_cache_remote_decode_origin_reuse_length, 0);
 }
 
-TEST_F(StreamCacheResourceTest, SuccessfulPrefillRefreshesOnlyAdoptedRemoteDecodeBlocksOnce) {
+TEST_F(StreamCacheResourceTest, NormalWritebackIncludesAdoptedRemoteDecodeBlocksAsPrefill) {
     for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        SCOPED_TRACE(role);
         auto backend = prepareStorageBackendResource(false, false, role);
         backend->match_origins = {CacheBlockOrigin::Prefill, CacheBlockOrigin::Decode};
         auto& resource = stream_->streamCacheResource();
         ASSERT_TRUE(resource.initKVBlock().ok());
         ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
         const auto keys = resource.kvCache().cacheKeys(0);
-        ASSERT_GE(keys.size(), 2u);
+        ASSERT_EQ(keys.size(), 3u);
         EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length, 2);
         resource.completePrefill();
         resource.completePrefill();
-        backend->shutdown();
-        EXPECT_EQ(backend->refreshed_keys, (CacheKeysType{keys[1]}));
         EXPECT_EQ(backend->writeCalls(), 0u);
+        stream_->generate_status_->status = StreamState::FINISHED;
+        stream_->fillSubGenerateStatus(StreamState::FINISHED);
+        stream_->releaseResource();
+        backend->shutdown();
+        const auto expected = role == RoleType::PREFILL ? CacheKeysType{keys[1], keys[2]} : keys;
+        EXPECT_EQ(backend->writtenKeyValues(), expected);
+        EXPECT_EQ(backend->written_origins, std::vector<CacheBlockOrigin>(expected.size(), CacheBlockOrigin::Prefill));
         EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length, 2);
     }
 }
 
-TEST_F(StreamCacheResourceTest, FailedLoadAndCancelledPrefillDoNotRefreshMatchedKeys) {
+TEST_F(StreamCacheResourceTest, FailedLoadAndCancellationAfterPrefillRespectNormalWriteback) {
     for (const bool cancel_after_read : {false, true}) {
         auto backend = prepareStorageBackendResource(false, false, RoleType::PREFILL);
         backend->match_origins = {CacheBlockOrigin::Decode, CacheBlockOrigin::Decode};
@@ -1704,12 +1703,19 @@ TEST_F(StreamCacheResourceTest, FailedLoadAndCancelledPrefillDoNotRefreshMatched
         auto& resource = stream_->streamCacheResource();
         ASSERT_TRUE(resource.initKVBlock().ok());
         ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
-        if (cancel_after_read) {
-            stream_->reportError(ErrorCode::CANCELLED, "cancelled after remote adoption");
-        }
         resource.completePrefill();
+        CacheKeysType expected;
+        if (cancel_after_read) {
+            stream_->reportError(ErrorCode::CANCELLED, "cancelled after successful prefill");
+        } else {
+            EXPECT_EQ(resource.kvCache().cacheResource(0).storageBackendReuseBlockNum(), 0u);
+            expected = resource.cacheKeys(0);
+            stream_->generate_status_->status = StreamState::FINISHED;
+            stream_->fillSubGenerateStatus(StreamState::FINISHED);
+        }
+        stream_->releaseResource();
         backend->shutdown();
-        EXPECT_TRUE(backend->refreshed_keys.empty());
+        EXPECT_EQ(backend->writtenKeyValues(), expected);
         EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length,
                   cancel_after_read ? 4 : 0);
     }

@@ -393,18 +393,6 @@ ClientWrapper::getWriteLocation(const std::string&              unique_id,
     return {true, std::move(result)};
 }
 
-bool ClientWrapper::updateCacheKeyMeta(const std::string& unique_id, const std::string& trace_id,
-                                      const std::vector<int64_t>& keys, const std::string& cache_key_meta) {
-#ifdef KVCM_HAS_CACHE_KEY_META_UPDATE
-    CHECK_INIT1(unique_id);
-    return checkError(client->UpdateCacheKeyMeta(trace_id, keys, cache_key_meta), client);
-#else
-    (void)unique_id; (void)trace_id; (void)keys; (void)cache_key_meta;
-    RTP_LLM_LOG_WARNING("KVCM client lacks KVCM_HAS_CACHE_KEY_META_UPDATE; Prefill metadata remains unchanged");
-    return false;
-#endif
-}
-
 bool ClientWrapper::removeCache(const std::string& unique_id, const std::string& trace_id,
                                 const std::vector<int64_t>& keys, const std::vector<int64_t>& tokens,
                                 const kv_cache_manager::BlockMask& block_mask) {

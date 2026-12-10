@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
@@ -164,7 +165,8 @@ public:
                   std::optional<int64_t>                            request_id = {},
                   size_t                                            remote_reuse_begin = 0,
                   size_t                                            remote_reuse_end = 0,
-                  std::optional<size_t>                             remote_prefill_blocks = {});
+                  std::optional<size_t>                             remote_prefill_blocks = {},
+                  const std::unordered_set<CacheKeyType>*           adopted_remote_decode_keys = nullptr);
     // Directly reclaim up to num_blocks device blocks belonging to one group set
     // (target_tier = NONE, content dropped). Returns the number actually freed.
     // Skips plans containing device blocks that would remain referenced after dropping.

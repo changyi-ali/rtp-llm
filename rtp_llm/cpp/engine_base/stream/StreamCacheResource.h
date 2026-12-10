@@ -74,6 +74,7 @@ public:
     // Called only after final Prefill forward and token/processor validation,
     // under the stream mutex, before handoff or output publication.
     void completePrefill();
+    const CacheKeysType& adoptedRemoteDecodeKeys() const { return adopted_remote_decode_keys_; }
     const BatchKVCacheResource& kvCache() const;
     BatchKVCacheResource&       kvCacheMutable();
     void                        setKVCache(const BatchKVCacheResource& kv_cache_resource);
@@ -180,6 +181,7 @@ private:
 
     // Physical block pins held for PD separation.
     std::shared_ptr<KVCacheResource> pd_kvcache_ref_;
+    // Read-time snapshot retained through normal writeback. Only successful remote loads contribute keys.
     CacheKeysType adopted_remote_decode_keys_;
     bool prefill_completed_{false};
 };

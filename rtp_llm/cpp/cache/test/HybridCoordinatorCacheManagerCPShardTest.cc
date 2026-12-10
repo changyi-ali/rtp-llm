@@ -356,28 +356,41 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RemoteReuseCountsFilterCanonica
     resource->cacheResource(2).setStorageBackendReuseBlockNum(5);  // End extends past publish_prefix.
     auto tokens = makeTokens(3, 24, 4);
     size_t resident = 0;
-    allocator->insertIntoCache(InsertInfo{resource, tokens, false}, resident);
+    allocator->insertIntoCache(InsertInfo{resource, tokens, false, Tier::DEVICE, 1}, resident);
+    // At 8 tokens per canonical CP block, key 103 is complete and key 105 crosses the boundary.
+    ASSERT_TRUE(resource->recordPrefillComputedEnd(19));
+    const CacheKeysType adopted_decode_keys{103, 105};
+    allocator->insertIntoCache(InsertInfo{resource, tokens, false, Tier::DEVICE, 2, &adopted_decode_keys}, resident);
     backend->shutdown();
-    ASSERT_EQ(backend->writes.size(), 3u);
-    const std::vector<std::vector<size_t>> kept{{0, 2}, {0, 1, 2}, {0, 1}};
+    ASSERT_EQ(backend->writes.size(), 6u);
     const CacheKeysType canonical{101, 103, 105};
-    for (int batch = 0; batch < 3; ++batch) {
-        const auto write = std::find_if(backend->writes.begin(), backend->writes.end(), [&](const auto& current) {
-            return std::any_of(current.handles.front().begin(), current.handles.front().end(), [&](const auto& handle) {
-                return handle.tag == "full" && handle.block == resource->blocks(batch, "full").front();
+    for (int request_id : {1, 2}) {
+        const std::vector<std::vector<size_t>> kept{
+            request_id == 1 ? std::vector<size_t>{0, 2} : std::vector<size_t>{0, 1, 2}, {0, 1, 2}, {0, 1}};
+        for (int batch = 0; batch < 3; ++batch) {
+            const auto write = std::find_if(backend->writes.begin(), backend->writes.end(), [&](const auto& current) {
+                return current.request_id == request_id
+                       && std::any_of(current.handles.front().begin(), current.handles.front().end(), [&](const auto& handle) {
+                              return handle.tag == "full" && handle.block == resource->blocks(batch, "full").front();
+                          });
             });
-        });
-        ASSERT_NE(write, backend->writes.end());
-        CacheKeysType expected;
-        for (const size_t key : kept[batch]) {
-            expected.push_back(canonical[key]);
-        }
-        EXPECT_EQ(*write->keys, expected);
-        for (size_t key = 0; key < kept[batch].size(); ++key) {
-            ASSERT_EQ(write->handles[key].size(), 2u);
-            for (const auto& handle : write->handles[key]) {
-                const size_t position = handle.tag == "linear" ? kept[batch][key] * 2 + 1 : kept[batch][key];
-                EXPECT_EQ(handle.block, resource->blocks(batch, handle.tag)[position]);
+            ASSERT_NE(write, backend->writes.end());
+            CacheKeysType expected;
+            std::vector<CacheBlockOrigin> origins;
+            for (const size_t index : kept[batch]) {
+                expected.push_back(canonical[index]);
+                if (request_id == 2) {
+                    origins.push_back(index < 2 ? CacheBlockOrigin::Prefill : CacheBlockOrigin::Decode);
+                }
+            }
+            EXPECT_EQ(*write->keys, expected);
+            EXPECT_EQ(write->block_origins, origins);
+            for (size_t key = 0; key < kept[batch].size(); ++key) {
+                ASSERT_EQ(write->handles[key].size(), 2u);
+                for (const auto& handle : write->handles[key]) {
+                    const size_t position = handle.tag == "linear" ? kept[batch][key] * 2 + 1 : kept[batch][key];
+                    EXPECT_EQ(handle.block, resource->blocks(batch, handle.tag)[position]);
+                }
             }
         }
     }

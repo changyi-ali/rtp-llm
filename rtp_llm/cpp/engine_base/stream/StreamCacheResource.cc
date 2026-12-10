@@ -132,19 +132,7 @@ void StreamCacheResource::completePrefill() {
         (resource_context_.role_type != RoleType::PREFILL && resource_context_.role_type != RoleType::PDFUSION)) {
         return;
     }
-    if (!batch_kv_cache_resource_->recordPrefillComputedEnd(stream_->inputLength())) {
-        return;
-    }
-    prefill_completed_ = true;
-    if (adopted_remote_decode_keys_.empty()) {
-        return;
-    }
-    try {
-        resource_context_.cache_manager->consumeRemoteDecodeKeys(std::move(adopted_remote_decode_keys_),
-                                                                 stream_->streamId());
-    } catch (const std::exception& error) {
-        RTP_LLM_LOG_WARNING("Prefill metadata update failed request=%ld: %s", stream_->streamId(), error.what());
-    }
+    prefill_completed_ = batch_kv_cache_resource_->recordPrefillComputedEnd(stream_->inputLength());
 }
 
 int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
@@ -179,8 +167,12 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 publishCompletedDecode(free_info.complete_token_ids->seqLength() - 1);
             }
             if (target_tier != Tier::NONE) {
-                InsertInfo insert_info{
-                    batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
+                InsertInfo insert_info{batch_kv_cache_resource_,
+                                       stream_->completeTokenIdsPtr(),
+                                       false,
+                                       target_tier,
+                                       stream_->streamId(),
+                                       prefill_completed_ ? &adopted_remote_decode_keys_ : nullptr};
                 size_t resident_prefix_length = 0;
                 resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             }

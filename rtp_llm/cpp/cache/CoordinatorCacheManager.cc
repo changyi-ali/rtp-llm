@@ -970,6 +970,7 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
             remote_prefill_blocks = static_cast<size_t>(*end) / block_tokens;
         }
     }
+    std::optional<std::unordered_set<CacheKeyType>> adopted_remote_decode_keys;
     for (int batch_id = 0; batch_id < batch_size; ++batch_id) {
         const auto& full_keys = kv_cache_resource->cacheKeys(batch_id);
         if (full_keys.empty()) {
@@ -1064,10 +1065,16 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
             remote_reuse_end = std::min(resource.reuseBlockNum(), publish_prefix);
             remote_reuse_begin =
                 std::min(resource.reuseBlockNum() - resource.storageBackendReuseBlockNum(), remote_reuse_end);
+            const auto* adopted = insert_info.adopted_remote_decode_keys;
+            if (!adopted_remote_decode_keys && adopted && !adopted->empty()
+                && remote_reuse_begin < std::min(remote_reuse_end, remote_prefill_blocks.value_or(0))) {
+                adopted_remote_decode_keys.emplace(adopted->begin(), adopted->end());
+            }
         }
         resident_prefix_length += block_tree_cache_->insert(
             insert_keys, resources, insert_info.target_tier, insert_info.is_resident, insert_info.request_id,
-            remote_reuse_begin, remote_reuse_end, remote_prefill_blocks);
+            remote_reuse_begin, remote_reuse_end, remote_prefill_blocks,
+            adopted_remote_decode_keys ? &*adopted_remote_decode_keys : nullptr);
     }
 }
 

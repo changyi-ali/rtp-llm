@@ -46,6 +46,19 @@ private:
     size_t pre_run_calls_{0};
 };
 
+class AdoptedRemoteBlockEngine: public NormalEngine {
+public:
+    using NormalEngine::NormalEngine;
+
+    absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>& input, preRunMode mode) override {
+        auto result = NormalEngine::preRun(input, mode);
+        if (result.ok() && !(*result)->cacheKeys().empty()) {
+            (*result)->streamCacheResource().adopted_remote_decode_keys_ = {(*result)->cacheKeys().front()};
+        }
+        return result;
+    }
+};
+
 class CountingReadyContext: public LoadAsyncContext {
 public:
     static std::shared_ptr<CountingReadyContext> create() {
@@ -231,7 +244,7 @@ TEST_F(SystemPromptConstructorTest, testMultiGroupPromptPreservesEveryTaggedRow)
 }
 
 TEST_F(SystemPromptConstructorTest, testResidentInsertFailureFailsWarmupAndReleasesRequestOwnership) {
-    const std::shared_ptr<NormalEngine>   engine         = createFocusedEngine<NormalEngine>();
+    const auto                            engine         = createFocusedEngine<AdoptedRemoteBlockEngine>();
     const std::shared_ptr<KVCacheManager> engine_manager = engine->resourceContext().cache_manager;
     const DeviceBlockPoolPtr pool = engine_manager->blockTreeCache()->groupSets().front()->devicePools().front();
     const size_t             request_blocks_before = pool->referencedBlocksNum();
@@ -241,6 +254,10 @@ TEST_F(SystemPromptConstructorTest, testResidentInsertFailureFailsWarmupAndRelea
     EXPECT_CALL(*allocator, insertIntoCache(testing::_, testing::_))
         .WillOnce(testing::Invoke([](const InsertInfo& info, size_t& resident_prefix_length) {
             EXPECT_TRUE(info.is_resident);
+            const auto& keys = info.batch_kv_cache_resource->cacheKeys(0);
+            ASSERT_FALSE(keys.empty());
+            ASSERT_NE(info.adopted_remote_decode_keys, nullptr);
+            EXPECT_EQ(*info.adopted_remote_decode_keys, CacheKeysType{keys.front()});
             resident_prefix_length = 0;
         }));
     KVCacheConfig config;

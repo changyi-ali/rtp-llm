@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -60,11 +61,12 @@ StoreEnvironment makeStoreEnvironment(const std::string&              name,
                                       const std::vector<size_t>&      lower_tier_blocks = {2},
                                       int                             task_pool_size    = 4,
                                       std::shared_ptr<StorageBackend> storage_backend   = nullptr,
-                                      TierWatermark                   device_watermark  = {}) {
+                                      TierWatermark                   device_watermark  = {},
+                                      size_t                          device_blocks     = kStoreDeviceBlocks) {
     StoreEnvironment env;
     for (size_t group_set_id = 0; group_set_id < lower_tier_blocks.size(); ++group_set_id) {
         env.device_pools.push_back(
-            makeDevicePool({{1, 0}}, kStoreDeviceBlocks, name + "_" + std::to_string(group_set_id)));
+            makeDevicePool({{1, 0}}, device_blocks, name + "_" + std::to_string(group_set_id)));
         RTP_LLM_CHECK(env.device_pools.back() != nullptr);
         env.host_pools.push_back(host_cache_on ? makeHostPool(1, lower_tier_blocks[group_set_id]) : nullptr);
         env.disk_pools.push_back(
@@ -608,6 +610,68 @@ TEST(BlockTreeStorerTest, RemoteReuseIntervalFiltersWritesBeforePinningAndKeepsT
     EXPECT_EQ(backend->submittedCount(), 2u);
     backend->finishWrite();
     EXPECT_EQ(backend->keys(), (CacheKeysType{100, 102, 100, 101, 102}));
+    for (const auto& blocks : holder) {
+        releaseDeviceBlocks(*env.cache, env.device_pools[0], blocks);
+    }
+}
+
+TEST(BlockTreeStorerTest, NormalWriteRefreshesOnlyAdoptedDecodeKeysWithinCompletedPrefill) {
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    using Origin = CacheBlockOrigin;
+    const CacheKeysType keys{100, 101, 102, 103, 104, 105};
+    auto backend = std::make_shared<PendingWriteBackend>();
+    auto env = makeStoreEnvironment("remote_refresh", true, false, false, {2}, 4, backend, {}, keys.size() + 1);
+    backend->setCache(env.cache.get());
+    const auto holder = allocateDeviceBlocksForTest(*env.groups[0], keys.size());
+    ASSERT_EQ(holder.size(), keys.size());
+    std::vector<std::vector<GroupSetResource>> resources(keys.size(), std::vector<GroupSetResource>(1));
+    for (size_t i = 0; i < keys.size(); ++i) {
+        resources[i][0].device_blocks = holder[i];
+    }
+
+    struct Case {
+        const char*                      name;
+        size_t                           reuse_begin;
+        size_t                           reuse_end;
+        std::optional<size_t>            prefill_blocks;
+        std::unordered_set<CacheKeyType> adopted_decode_keys;
+        std::vector<size_t>              expected_indices;
+        std::vector<Origin>              expected_origins;
+    };
+    const auto p = Origin::Prefill;
+    const auto d = Origin::Decode;
+    const Case cases[] = {
+        {"mixed remote hits", 1, 5, 4, {102, 104, 999}, {0, 2, 5}, {p, p, d}},
+        {"all remote hits were D", 0, 6, 6, {100, 101, 102, 103, 104, 105}, {0, 1, 2, 3, 4, 5}, {p, p, p, p, p, p}},
+        {"no adopted D", 0, 6, 6, {}, {}, {}},
+        {"no completed boundary", 1, 5, {}, {102, 104}, {0, 5}, {}},
+        {"no complete P block", 1, 5, 0, {102, 104}, {0, 5}, {d, d}},
+        {"no skip interval", 0, 0, 4, {102, 104}, {0, 1, 2, 3, 4, 5}, {p, p, p, p, d, d}},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        bool inspected = false;
+        backend->inspect_write = [&](const StorageRequest& request) {
+            inspected = true;
+            ASSERT_EQ(request.keys->size(), test.expected_indices.size());
+            ASSERT_EQ(request.handles.size(), test.expected_indices.size());
+            EXPECT_EQ(request.block_origins, test.expected_origins);
+            for (size_t i = 0; i < test.expected_indices.size(); ++i) {
+                const auto source = test.expected_indices[i];
+                EXPECT_EQ((*request.keys)[i], keys[source]);
+                ASSERT_EQ(request.handles[i].size(), 1u);
+                EXPECT_EQ(request.handles[i][0].block, holder[source][0]);
+            }
+        };
+        env.cache->insert(keys, resources, Tier::DEVICE, false, {}, test.reuse_begin, test.reuse_end,
+                          test.prefill_blocks, &test.adopted_decode_keys);
+        backend->finishWrite();
+        EXPECT_EQ(inspected, !test.expected_indices.empty());
+        EXPECT_EQ(env.cache->getKeySnapshot().keys, keys);
+        backend->inspect_write = {};
+    }
     for (const auto& blocks : holder) {
         releaseDeviceBlocks(*env.cache, env.device_pools[0], blocks);
     }

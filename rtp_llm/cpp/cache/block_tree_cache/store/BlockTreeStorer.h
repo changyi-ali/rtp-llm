@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
@@ -34,7 +35,8 @@ public:
                                  std::optional<int64_t>                            request_id         = {},
                                  size_t                                            remote_reuse_begin = 0,
                                  size_t                                            remote_reuse_end   = 0,
-                                 std::optional<size_t>                             remote_prefill_blocks = {});
+                                 std::optional<size_t>                             remote_prefill_blocks = {},
+                                 const std::unordered_set<CacheKeyType>*           adopted_remote_decode_keys = nullptr);
 
     // Append an already-resolved complete group, without inserting tree nodes
     // or importing tier/eviction metadata into a remote-only publication.
@@ -51,7 +53,8 @@ private:
                                       const std::optional<int64_t>&                     request_id,
                                       size_t                                            remote_reuse_begin,
                                       size_t                                            remote_reuse_end,
-                                      std::optional<size_t>                             remote_prefill_blocks) const;
+                                      std::optional<size_t>                             remote_prefill_blocks,
+                                      const std::unordered_set<CacheKeyType>*           adopted_remote_decode_keys) const;
 
     BlockTree*                      tree_;
     BlockTreeEvictor&               evictor_;

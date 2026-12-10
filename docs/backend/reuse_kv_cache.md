@@ -44,18 +44,23 @@ including a block that crosses the boundary. For example, with four tokens per
 block and a ten-token prompt, a Decode write of three complete blocks carries
 `P, P, D`.
 
-After a successful Prefill, RTP submits a metadata-only `UpdateCacheKeyMeta`
-for the remote `D` keys it adopted. This also covers keys filtered out of normal
-KV writes. KVCM refreshes the live replicas in the request's instance. A Prefill
-write that adds a replica also refreshes existing replicas for keys marked `P`.
-The update uses the backend's bounded background queue. Once the update is
-visible, a subsequent remote read sees `P`; an in-flight reader retains its
-earlier snapshot. Expired or failed refreshes can leave a `D` tag visible.
+Prefill records the remote `D` keys it actually reused. At normal writeback,
+a single-replica Prefill worker includes those keys in `StartWrite` with tag
+`P`, alongside newly computed blocks. Other remote hits in the reused range
+are skipped as usual. For example, if a request reads A as `P` and B as `D`
+and then computes C, the worker submits B and C with tag `P`.
+
+KVCM refreshes existing live replicas even when the replica count is already
+sufficient and the KV payload write is skipped. When another replica is
+needed, the new replica receives the same tag. RTP holds source GPU blocks
+until KVCM decides which keys need data. A later reader sees `P` once the
+refresh succeeds. Reads before writeback can still see `D`, and requests
+cancelled before normal writeback leave the remote tags as they were.
 
 Remote attribution uses an RTP build linked to a KVCM SDK with
-`KVCM_HAS_CACHE_KEY_META`. Metadata-only consumption and refresh during replica
-creation require the corresponding server and SDK support
-(`KVCM_HAS_CACHE_KEY_META_UPDATE` and `KVCM_HAS_START_WRITE_EXISTING_KEY_META`).
+`KVCM_HAS_CACHE_KEY_META`. Refresh during `StartWrite` requires a matching
+server and SDK with `KVCM_HAS_START_WRITE_EXISTING_KEY_META` (also exposed under
+its earlier name, `KVCM_HAS_START_WRITE_SKIPPED_KEY_META`).
 
 ## Cache Tiers (L1 / L2 / L3)
 

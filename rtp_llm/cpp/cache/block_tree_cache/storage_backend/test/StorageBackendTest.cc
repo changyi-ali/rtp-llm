@@ -725,50 +725,6 @@ StorageRequest makeRequest(BlockIdxType block, size_t key_count = 1) {
     return {std::make_shared<CacheKeysType>(std::move(keys)), std::move(handles)};
 }
 
-class PrefillMetadataBackend: public TestBackend {
-public:
-    using TestBackend::TestBackend;
-    ~PrefillMetadataBackend() override { shutdown(); }
-    CacheKeysType updated_keys;
-    std::optional<int64_t> updated_request;
-protected:
-    bool supportsPrefillCompletion() const noexcept override { return true; }
-    bool completePrefillImpl(const CacheKeysType& keys, std::optional<int64_t> request_id,
-                             StorageBackendExecutor::Clock::time_point) override {
-        updated_keys = keys;
-        updated_request = request_id;
-        return true;
-    }
-};
-
-TEST(StorageBackendTest, PrefillMetadataUsesQueueAndDrainsBeforeShutdownWithoutPayload) {
-    auto executor = std::make_shared<HoldingExecutor>();
-    auto pool = std::make_shared<TestBlockPool>();
-    PrefillMetadataBackend backend(true, executor);
-    ASSERT_TRUE(initBackend(backend, pool));
-    EXPECT_TRUE(backend.completePrefill({101, 102}, 42));
-    EXPECT_TRUE(backend.updated_keys.empty());
-    EXPECT_EQ(executor->pendingCount(), 1u);
-    backend.shutdown();
-    EXPECT_EQ(backend.updated_keys, (CacheKeysType{101, 102}));
-    EXPECT_EQ(backend.updated_request, 42);
-    EXPECT_EQ(backend.writeHandleCount(), 0u);
-    EXPECT_FALSE(backend.completePrefill({103}, 43));
-    EXPECT_EQ(backend.updated_keys, (CacheKeysType{101, 102}));
-}
-
-TEST(StorageBackendTest, RejectedPrefillMetadataDoesNotRunInlineOrAfterShutdown) {
-    auto executor = std::make_shared<HoldingExecutor>();
-    auto pool = std::make_shared<TestBlockPool>();
-    PrefillMetadataBackend backend(true, executor);
-    ASSERT_TRUE(initBackend(backend, pool));
-    executor->setReject(true);
-    EXPECT_FALSE(backend.completePrefill({101}, 42));
-    EXPECT_TRUE(backend.updated_keys.empty());
-    EXPECT_EQ(executor->pendingCount(), 0u);
-    backend.shutdown();
-}
-
 class DeferredReadBackend: public QuarantineObservingBackend {
 public:
     using QuarantineObservingBackend::QuarantineObservingBackend;

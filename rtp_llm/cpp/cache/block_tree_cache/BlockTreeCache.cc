@@ -192,7 +192,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                               std::optional<int64_t>                            request_id,
                               size_t                                            remote_reuse_begin,
                               size_t                                            remote_reuse_end,
-                              std::optional<size_t>                             remote_prefill_blocks) {
+                              std::optional<size_t>                             remote_prefill_blocks,
+                              const std::unordered_set<CacheKeyType>*           adopted_remote_decode_keys) {
     size_t                                 resident_prefix_length = 0;
     StorageWriteTask                       storage_write;
     std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
@@ -210,7 +211,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                                             request_id,
                                             remote_reuse_begin,
                                             remote_reuse_end,
-                                            remote_prefill_blocks);
+                                            remote_prefill_blocks,
+                                            adopted_remote_decode_keys);
     }
     if (storage_write) {
         storage_backend_->write(std::move(storage_write));

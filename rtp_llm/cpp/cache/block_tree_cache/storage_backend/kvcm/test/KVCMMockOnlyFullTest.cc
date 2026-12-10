@@ -43,32 +43,6 @@ double snapshotMetric(kmonitor::MutableMetric* metric, const kmonitor::MetricsTa
     return std::stod(record.Values().front()->Value());
 }
 
-TEST(KVCMMockOnlyFullTest, PrefillCompletionUpdatesCanonicalKeysOffCallerThreadWithBoundedRetry) {
-    auto environment = makeBackendEnvironment("kvcm_prefill_complete");
-    auto client = std::make_shared<MockClientWrapper>();
-    EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
-    EXPECT_CALL(*client, shutdown()).Times(1);
-    EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, _, _)).Times(0);
-    ParallelismConfig parallel;
-    parallel.role_type = RoleType::PREFILL;
-    auto backend = makeBackend(environment, parallel, client);
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(), environment.pools_by_tag,
-        [&](int layer, const std::string&, int block) {
-            return environment.device_pool->convertIndexToBuffer(layer, block);
-        }));
-    const auto caller = std::this_thread::get_id();
-    const CacheKeysType keys{101, 102, 103};
-    EXPECT_CALL(*client, updateCacheKeyMeta("", "42", keys, "P"))
-        .WillOnce(Invoke([&](const auto&, const auto&, const auto&, const auto&) {
-            EXPECT_NE(std::this_thread::get_id(), caller);
-            return false;
-        }))
-        .WillOnce(Return(true));
-    EXPECT_TRUE(backend->completePrefill(keys, 42));
-    ASSERT_TRUE(waitForBackendOperationsForTest(*backend.backend));
-    backend->shutdown();
-}
-
 TEST(KVCMMockOnlyFullTest, MetadataRpcPreservesFiltersMasksAndHitResponses) {
     auto environment = makeBackendEnvironment("kvcm_metadata_hits");
     auto client = std::make_shared<MockClientWrapper>();

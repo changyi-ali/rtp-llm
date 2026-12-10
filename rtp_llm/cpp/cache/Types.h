@@ -139,6 +139,8 @@ struct InsertInfo {
     bool                    is_resident;
     Tier                    target_tier{Tier::DEVICE};
     std::optional<int64_t>  request_id{std::nullopt};
+    // Borrowed while the normal write request is assembled.
+    const CacheKeysType*    adopted_remote_decode_keys{nullptr};
 };
 
 }  // namespace rtp_llm
