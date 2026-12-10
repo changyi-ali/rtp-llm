@@ -14,7 +14,7 @@ https://search-ad.oss-cn-hangzhou-zmf-internal.aliyuncs.com/rtp-llm-deps/dsv41/2
 # Preserve existing model KV formats through a separate namespace.
 https://search-ad.oss-cn-hangzhou-zmf-internal.aliyuncs.com/rtp-llm-deps/dsv41/20261009/flash_mla_legacy-1.0.0%2B92fd68b.rtp1-cp310-cp310-linux_aarch64.whl
 # Official DeepEP main@a56d6156 with legacy Buffer and V2 APIs.
-http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep-ep/deep_ep-2.1.0%2Ba56d615-2-cp310-cp310-linux_aarch64.whl
+https://search-ad.oss-cn-hangzhou-zmf-internal.aliyuncs.com/rtp-llm-deps/dsv41/deep-ep/nccl-2.32.6/1554f1f1a4c0aab37d1b337eb0e4302068eebc4ac04788489e5ebc404e9ba89b/deep_ep-2.1.0%2Ba56d615-4-cp310-cp310-linux_aarch64.whl
 
 # Unified rtp_kernel built from cuda_extension feat/port-nvfp4-xqa@94fd20eb
 # against torch 2.11+cu130; NVFP4 mm only (no XQA wrappers).
