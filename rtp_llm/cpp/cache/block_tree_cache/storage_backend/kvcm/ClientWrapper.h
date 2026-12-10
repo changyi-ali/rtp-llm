@@ -74,7 +74,8 @@ public:
                      const std::vector<std::string>& location_spec_group_names,
                      int64_t                         write_timeout_seconds,
                      int32_t                         min_replica_count = 0,
-                     const std::vector<CacheBlockOrigin>& block_origins = {});
+                     const std::vector<CacheBlockOrigin>& block_origins = {},
+                     bool refresh_prefill_on_skip = false);
 
     virtual bool removeCache(const std::string& unique_id, const std::string& trace_id,
                              const std::vector<int64_t>& keys, const std::vector<int64_t>& tokens,
@@ -107,8 +108,6 @@ public:
                                                     const kv_cache_manager::Locations& locations);
     // Reuse the existing shutdown-aware wait for bounded metadata cleanup.
     bool waitForRetry(int sleep_time_ms);
-    virtual bool updateCacheKeyMeta(const std::string& unique_id, const std::string& trace_id,
-                                    const std::vector<int64_t>& keys, const std::string& cache_key_meta);
 
     // The tag selects a registered transfer client; vector slots stay private.
     // PACE uses the first client, which owns all GPU registrations. Span-bound backends must use their own pool's tag.

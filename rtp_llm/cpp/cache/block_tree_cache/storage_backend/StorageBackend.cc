@@ -763,38 +763,6 @@ bool StorageBackend::write(StorageWriteTask task) {
     return dispatchWrite(std::move(task), {}, deadline);
 }
 
-bool StorageBackend::completePrefill(CacheKeysType keys, std::optional<int64_t> request_id) {
-    if (keys.empty()) return false;
-    if (!initialized_ || !remoteCacheEnabled() || !supportsPrefillCompletion()) {
-        onPrefillCompletionOutcome(!initialized_ ? "not_initialized" :
-                                   !remoteCacheEnabled() ? "disabled" : "unsupported");
-        RTP_LLM_LOG_DEBUG("Prefill cache metadata notification skipped request=%ld initialized=%d enabled=%d supported=%d",
-                          request_id.value_or(-1), initialized_, remoteCacheEnabled(), supportsPrefillCompletion());
-        return false;
-    }
-    const auto deadline = StorageBackendExecutor::Clock::now() + timeout_;
-    return dispatch([this, keys = std::move(keys), request_id, deadline](Lifecycle outcome, Task finished) {
-        block_tree_cache_detail::ScopeRollback finish([&] { finished(); });
-        bool updated = false;
-        const char* result = outcome != Lifecycle::ACCEPTING ? "rejected" :
-                             !remoteCacheEnabled() ? "disabled" :
-                             StorageBackendExecutor::Clock::now() >= deadline ? "expired" : "failed";
-        if (outcome == Lifecycle::ACCEPTING && remoteCacheEnabled()
-            && StorageBackendExecutor::Clock::now() < deadline) {
-            try {
-                updated = completePrefillImpl(keys, request_id, deadline);
-            } catch (const std::exception& error) {
-                RTP_LLM_LOG_WARNING("Prefill cache metadata update exception: %s", error.what());
-            } catch (...) {}
-        }
-        if (!updated) {
-            RTP_LLM_LOG_WARNING("Prefill cache metadata not updated request=%ld keys=%zu outcome=%s",
-                                request_id.value_or(-1), keys.size(), result);
-        }
-        onPrefillCompletionOutcome(updated ? "updated" : result);
-    }, BlockTreeTaskClass::BACKGROUND, false, deadline);
-}
-
 bool StorageBackend::enqueuePlannedWrite(std::function<StorageWriteTask()> prepare,
                                          StorageBackendExecutor::Clock::time_point deadline) {
     if (!remoteCacheEnabled()) return false;

@@ -143,7 +143,7 @@ void StreamCacheResource::completePrefill() {
     }
     if (reuseCache()) {
         try {
-            resource_context_.cache_manager->completePrefill(*batch_kv_cache_resource_, end, stream_->streamId());
+            resource_context_.cache_manager->completePrefill(*batch_kv_cache_resource_, end);
         } catch (const std::exception& error) {
             RTP_LLM_LOG_WARNING("Prefill cache phase notification failed request=%ld: %s",
                                 stream_->streamId(), error.what());

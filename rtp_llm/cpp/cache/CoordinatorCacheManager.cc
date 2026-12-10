@@ -949,7 +949,7 @@ bool CoordinatorCacheManager::canStartDecodePublication(const BatchKVCacheResour
     return backend && backend->canStartDecodePublication(resource);
 }
 
-void CoordinatorCacheManager::completePrefill(const BatchKVCacheResource& resource, int64_t end, int64_t request_id) {
+void CoordinatorCacheManager::completePrefill(const BatchKVCacheResource& resource, int64_t end) {
     if (!block_tree_cache_ || end <= 0 || resource.batchSize() == 0) return;
     const auto& mapper = cp_slot_mapper_;
     const size_t stride = mapper ? mapper->reuseBlockTokens(config_) : seqSizePerBlock();
@@ -957,7 +957,7 @@ void CoordinatorCacheManager::completePrefill(const BatchKVCacheResource& resour
     const auto& full_keys = resource.cacheKeys(0);
     auto keys = mapper && mapper->isSharded() ? cpCanonicalCacheKeys(mapper, full_keys) : full_keys;
     keys.resize(std::min(keys.size(), static_cast<size_t>(end) / stride));
-    block_tree_cache_->markPrefillComplete(keys, request_id);
+    block_tree_cache_->markPrefillComplete(keys);
 }
 
 void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {

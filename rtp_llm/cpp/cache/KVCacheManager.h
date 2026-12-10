@@ -102,7 +102,7 @@ public:
     // Outputs the resident key-prefix count; ordinary inserts report zero.
     void insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length);
     bool captureCompletedDecode(const BatchKVCacheResource& resource, size_t computed_end, bool finished = true) const;
-    void completePrefill(const BatchKVCacheResource& resource, int64_t end, int64_t request_id) const;
+    void completePrefill(const BatchKVCacheResource& resource, int64_t end) const;
     // On success the preparation worker owns the request's block references.
     // The caller must not free them again. Rejection leaves the resource intact.
     bool tryDeferDSparkPublication(const FreeInfo& free_info, bool append_only);

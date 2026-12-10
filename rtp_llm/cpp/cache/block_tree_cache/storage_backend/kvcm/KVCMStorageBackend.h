@@ -95,10 +95,6 @@ protected:
     void writeImpl(const StorageRequest& request) override;
     bool startWriteImpl(const StorageRequest& request, WriteCompletion done, WritePinFilter retain_pins) override;
     void shutdownImpl() noexcept override;
-    bool supportsPrefillCompletion() const noexcept override;
-    bool completePrefillImpl(const CacheKeysType& keys, std::optional<int64_t> request_id,
-                             StorageBackendExecutor::Clock::time_point deadline) override;
-    void onPrefillCompletionOutcome(const char* outcome) noexcept override;
     void onRemoteCacheSkipped(const char* stage) noexcept override;
     void onQuarantined(bool is_write, StorageQuarantineReason reason, size_t block_count) noexcept override;
     void onQuarantineChanged(uint64_t                          generation,

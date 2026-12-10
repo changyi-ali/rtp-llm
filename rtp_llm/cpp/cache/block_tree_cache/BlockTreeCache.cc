@@ -179,13 +179,10 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
     return result;
 }
 
-void BlockTreeCache::markPrefillComplete(const CacheKeysType& cache_keys, std::optional<int64_t> request_id) {
+void BlockTreeCache::markPrefillComplete(const CacheKeysType& cache_keys) {
     if (cache_keys.empty()) return;
-    {
-        CacheLockGuard lock(mutex_, *metrics_reporter_, "prefill_complete");
-        tree_->markPrefillComplete(cache_keys);
-    }
-    if (storage_backend_) storage_backend_->completePrefill(cache_keys, request_id);
+    CacheLockGuard lock(mutex_, *metrics_reporter_, "prefill_complete");
+    tree_->markPrefillComplete(cache_keys);
 }
 
 void BlockTreeCache::insert(const CacheKeysType&                              cache_keys,

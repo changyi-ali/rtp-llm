@@ -32,13 +32,13 @@ pipeline.stop()
 
 ## Reuse length by block origin
 
-The tags describe cache **phase state**, shared across sessions in the same cache
-instance. `D` means a complete block produced by Decode that has not yet been
-consumed by a successful Prefill. After successful Prefill, all its complete
-prefix blocks become `P`, including reused `D` and unknown blocks. With 16 tokens
-per block and Prefill ending at token count 20, the first block becomes `P`;
-the partial second block becomes `D` if Decode completes it. Decode inherits the
-consumed `P` prefix even if it preloaded an older `D` copy before the handoff.
+The tags record cache **phase state** at each cache location, shared across sessions
+in the same instance. `D` marks a complete block published by Decode. A successful
+Prefill marks all its complete local prefix blocks `P`, including reused `D` and
+unknown blocks. With 16 tokens per block and Prefill ending at token count 20, the
+first block becomes `P`. The partial second block becomes `D` if Decode completes it.
+Decode inherits the consumed `P` prefix even if it preloaded an older `D` copy
+before the handoff.
 Failure or cancellation before Prefill computation and token/processor validation
 complete does not consume blocks. A later output delivery or Decode failure does
 not roll back an already completed Prefill.
@@ -69,22 +69,18 @@ the entire shared instance, with no same-session restriction.
 Remote attribution requires a KVCM server that stores `cache_key_metas` and an
 RTP build linked against its matching client RPM (`KVCM_HAS_CACHE_KEY_META`).
 RTP writes the one-byte tags `P` and `D` alongside the existing cache keys.
-Consuming existing remote entries additionally requires the SDK feature
-`KVCM_HAS_CACHE_KEY_META_UPDATE` and `MetaClient::UpdateCacheKeyMeta` support on
-the server. All complete canonical prefix keys are sent, even when
-`skip_remote_reused_write` suppresses their payload write. The notification
-updates live replicas in the registered instance; missing keys are no-ops.
+With a server and SDK that support `KVCM_HAS_START_WRITE_SKIPPED_KEY_META`,
+Prefill and PD fusion include the `P` refresh value in their ordinary
+`StartWrite`. When KVCM skips a submitted block carrying `P`, it updates its live
+replicas. Blocks that need a new replica carry their per-block tag on that
+replica. Decode publications only tag new replicas.
 
-Metadata updates run in the existing bounded backend queue, outside the forward
-loop and tree lock. They start at most two attempts before the task deadline;
-each RPC uses the configured SDK channel timeout. They are drained during
-shutdown. Queue rejection, expiry, unsupported SDKs and RPC
-failure leave remote metadata unchanged and are logged; KVCM reports
-`rtp_llm_remote_cache_outcome_qps{stage="prefill_complete",outcome=...}` with
-`updated`, `failed`, `rejected`, `expired`, or `disabled`. Admission alone is
-not a remote success. Concurrent reads may still observe `D` before the queued
-update commits. Keys that disappear entirely and are recreated after that
-update require a later Prefill notification; no global history is retained.
+RTP omits already adopted remote blocks from eligible writes before allocating
+source pins. These keys keep their remote tag and can count as remote Decode
+reuse again on a later request. An entirely omitted write makes no KVCM call.
+Local Prefill attribution and the P-D handoff still use the validated Prefill
+boundary. With an older metadata-capable SDK or server, the write only tags newly
+allocated replicas.
 
 ## Cache Tiers (L1 / L2 / L3)
 

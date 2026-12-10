@@ -198,7 +198,7 @@ public:
     const std::vector<GroupSetPtr>& groupSets() const {
         return tree_->groupSets();
     }
-    void markPrefillComplete(const CacheKeysType& cache_keys, std::optional<int64_t> request_id);
+    void markPrefillComplete(const CacheKeysType& cache_keys);
 
     std::shared_ptr<StorageBackend> storageBackend() const {
         return storage_backend_;

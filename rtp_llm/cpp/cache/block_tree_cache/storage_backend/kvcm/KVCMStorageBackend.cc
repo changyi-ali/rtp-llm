@@ -715,38 +715,6 @@ public:
         }
     }
 
-    bool supportsPrefillCompletion() const noexcept {
-        return parallelism_config_.tp_rank == 0 && !is_decode_role_;
-    }
-
-    bool completePrefill(const CacheKeysType& keys, std::optional<int64_t> request_id, Clock::time_point deadline) {
-        // Registration, match and StartWrite all use the default config key "".
-        // Metadata covers every complete key, independently of payload skips.
-        const auto trace = request_id ? std::to_string(*request_id) : nextTraceId("prefill_complete", write_trace_sequence_);
-        bool success = false;
-        for (int attempt = 0; attempt < 2 && Clock::now() < deadline && !completion_stopped_.load(); ++attempt) {
-            try {
-                success = client_wrapper_->updateCacheKeyMeta("", trace, keys, kvcm::kPrefillMeta);
-            } catch (const std::exception& error) {
-                RTP_LLM_LOG_WARNING("KVCM Prefill metadata attempt=%d failed: %s", attempt + 1, error.what());
-            }
-            if (success || attempt == 1 || !client_wrapper_->waitForRetry(10)) break;
-        }
-        return success;
-    }
-
-    void reportPrefillCompletionOutcome(const char* outcome) noexcept {
-        if (!supportsPrefillCompletion()) return;
-        try {
-            RtpLLMRemoteCacheOutcomeMetricsCollector collector;
-            collector.stage = "prefill_complete";
-            collector.outcome = outcome;
-            reportRemoteMetrics<RtpLLMRemoteCacheOutcomeMetrics>(collector);
-        } catch (...) {
-            RTP_LLM_LOG_WARNING("failed to report Prefill metadata completion outcome=%s", outcome);
-        }
-    }
-
     StorageMatchResult match(const StorageRequest& request) {
         if (decode_publication_enabled_ && (is_decode_role_ || completion_stopped_.load())) {
             return {request.local_matched_blocks_num, nullptr};
@@ -1162,7 +1130,8 @@ public:
                                                      location_spec_group_names,
                                                      /*write_timeout_seconds=*/300,
                                                      kv_cache_config_.kvcm_min_replica_count,
-                                                     request.block_origins);
+                                                     request.block_origins,
+                                                     /*refresh_prefill_on_skip=*/!is_decode_role_);
         }();
         RTP_LLM_CHECK_WITH_INFO(success, "KVCM StartWrite failed");
         publication.start_acknowledged = true;
@@ -3148,19 +3117,6 @@ bool KVCMStorageBackend::startWriteImpl(const StorageRequest& request,
 
 void KVCMStorageBackend::shutdownImpl() noexcept {
     impl_->shutdown();
-}
-
-bool KVCMStorageBackend::supportsPrefillCompletion() const noexcept {
-    return impl_->supportsPrefillCompletion();
-}
-
-bool KVCMStorageBackend::completePrefillImpl(const CacheKeysType& keys, std::optional<int64_t> request_id,
-                                            StorageBackendExecutor::Clock::time_point deadline) {
-    return impl_->completePrefill(keys, request_id, deadline);
-}
-
-void KVCMStorageBackend::onPrefillCompletionOutcome(const char* outcome) noexcept {
-    impl_->reportPrefillCompletionOutcome(outcome);
 }
 
 void KVCMStorageBackend::onRemoteCacheSkipped(const char* stage) noexcept {

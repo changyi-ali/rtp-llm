@@ -108,7 +108,7 @@ public:
     }
 
     void attachBlockTreeCache(BlockTreeCachePtr block_tree_cache);
-    void completePrefill(const BatchKVCacheResource& resource, int64_t end, int64_t request_id);
+    void completePrefill(const BatchKVCacheResource& resource, int64_t end);
     bool captureCompletedDecode(const BatchKVCacheResource&, size_t, bool = true) const;
     std::shared_ptr<StorageCompletionAdmission> reserveDecodePublication(size_t bytes) const;
     bool canStartDecodePublication(const BatchKVCacheResource& resource) const;

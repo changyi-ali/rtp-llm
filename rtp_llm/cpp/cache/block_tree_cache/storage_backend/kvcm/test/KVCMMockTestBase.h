@@ -154,8 +154,6 @@ public:
                  const std::vector<std::string>&),
                 (override));
     MOCK_METHOD(void, shutdown, (), (noexcept, override));
-    MOCK_METHOD(bool, updateCacheKeyMeta,
-                (const std::string&, const std::string&, const std::vector<int64_t>&, const std::string&), (override));
     MOCK_METHOD((std::pair<bool, kv_cache_manager::Locations>),
                 match,
                 (const std::string&,
@@ -183,10 +181,12 @@ public:
                  int64_t,
                  int32_t),
                 ());
+    std::function<void(const std::vector<CacheBlockOrigin>&, bool)> observe_write_meta;
     std::pair<bool, kv_cache_manager::WriteLocation>
     getWriteLocation(const std::string& id, const std::string& trace, const std::vector<int64_t>& keys,
                      const std::vector<int64_t>& tokens, const std::vector<std::string>& groups,
-                     int64_t timeout, int32_t replicas, const std::vector<CacheBlockOrigin>&) override {
+                     int64_t timeout, int32_t replicas, const std::vector<CacheBlockOrigin>& origins, bool refresh_prefill) override {
+        if (observe_write_meta) observe_write_meta(origins, refresh_prefill);
         return getWriteLocation(id, trace, keys, tokens, groups, timeout, replicas);
     }
     MOCK_METHOD(bool, removeCache,

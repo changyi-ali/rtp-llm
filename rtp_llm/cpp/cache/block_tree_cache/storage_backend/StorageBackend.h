@@ -226,9 +226,6 @@ public:
     // Returns admission only, not the I/O result; never waits for completion.
     // Retained source pins live through payload completion and publication.
     bool write(StorageWriteTask task);
-    // Optional metadata-only notification. Admission is asynchronous and does
-    // not imply a remote commit. Uses the bounded queue and shutdown drain.
-    bool completePrefill(CacheKeysType keys, std::optional<int64_t> request_id);
     // Optional EOS publication. Non-supporting backends keep their original
     // behavior; admission is not a successful remote commit.
     virtual bool captureCompletedDecode(const BatchKVCacheResource&, size_t, bool = true) {
@@ -289,10 +286,6 @@ protected:
         return false;
     }
     virtual void               shutdownImpl() noexcept {}
-    virtual bool supportsPrefillCompletion() const noexcept { return false; }
-    virtual bool completePrefillImpl(const CacheKeysType&, std::optional<int64_t>,
-                                     StorageBackendExecutor::Clock::time_point) { return false; }
-    virtual void onPrefillCompletionOutcome(const char*) noexcept {}
     virtual void               onRemoteCacheSkipped(const char*) noexcept {}
     virtual void               onQuarantined(bool, StorageQuarantineReason, size_t) noexcept {}
     virtual void               onQuarantineChanged(uint64_t, size_t, size_t,
