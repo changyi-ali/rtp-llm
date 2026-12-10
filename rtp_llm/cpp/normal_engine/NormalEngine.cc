@@ -970,6 +970,12 @@ bool NormalEngine::prepareStreamForEnqueue(const GenerateStreamPtr& stream) cons
     if (pd_sep_config.role_type == RoleType::DECODE && sp_config.dsparkNgramEnabled()) {
         static_cast<MtpExecutor&>(*executor_).admitDSparkNgramHistory(stream);
     }
+    // Match the validated pipeline startup gate without reading the execution
+    // thread's scheduler pointer during concurrent shutdown.
+    if (pd_sep_config.role_type == RoleType::PREFILL && parallelism_config.tp_rank == 0
+        && runtime_config.fifo_scheduler_config.prefill_async_scheduling) {
+        stream->markPrefillPipeline();
+    }
     return true;
 }
 

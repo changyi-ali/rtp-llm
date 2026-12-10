@@ -76,6 +76,10 @@ inline constexpr const char* kAttrRtpLlmPrefillEarlyBatchPrepareWallUs = "rtp_ll
 inline constexpr const char* kAttrRtpLlmPrefillPreviousBatchWaitUs     = "rtp_llm.prefill.previous_batch_wait_us";
 // Residual wall time after KV readiness and previous execution release; may include batch formation.
 inline constexpr const char* kAttrRtpLlmPrefillFinalPrepareWallUs = "rtp_llm.prefill.final_prepare_wall_us";
+inline constexpr const char* kAttrRtpLlmPrefillReadyToCandidateUs = "rtp_llm.prefill.ready_to_candidate_us";
+inline constexpr const char* kAttrRtpLlmPrefillCandidateToClaimUs = "rtp_llm.prefill.candidate_to_claim_us";
+inline constexpr const char* kAttrRtpLlmPrefillForwardToFirstTokenUs = "rtp_llm.prefill.forward_to_first_token_us";
+inline constexpr const char* kAttrRtpLlmPrefillForwardToDoneUs = "rtp_llm.prefill.forward_to_done_us";
 // Low-cardinality reason when a completed request has incomplete pre-forward timing.
 inline constexpr const char* kAttrRtpLlmPrefillTimingError = "rtp_llm.prefill.timing_error";
 // Frontend-to-prefill handoff delay on the master coalescing path: from the

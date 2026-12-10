@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <utility>
 
@@ -36,6 +37,9 @@ struct PhaseTiming {
     int64_t     scheduler_enqueue_time_us   = 0;
     int64_t     can_run_time_us             = 0;
     int64_t     kv_ready_time_us            = 0;
+    bool        prefill_pipeline            = false;
+    bool        prefill_only                = false;
+    int64_t     prefill_load_admission_time_us = 0;
     int64_t     prefill_early_prepare_done_us = 0;
     int64_t     prefill_ready_publish_us      = 0;
     int64_t     prefill_candidate_join_us     = 0;
@@ -133,7 +137,8 @@ inline void synthesizeChildSpan(const opentelemetry::nostd::shared_ptr<opentelem
                                 bool                             truncated    = false,
                                 const char*                      error_type   = nullptr,
                                 int64_t                          error_code   = -1,
-                                const char*                      error_reason = nullptr) {
+                                const char*                      error_reason = nullptr,
+                                const char*                      error_description = nullptr) {
     if (parent_span == nullptr || duration_us <= 0) {
         return;
     }
@@ -167,7 +172,8 @@ inline void synthesizeChildSpan(const opentelemetry::nostd::shared_ptr<opentelem
             span->SetAttribute(kAttrGenAiPdRole, pd_role);
         }
         if (status == opentelemetry::trace::StatusCode::kError) {
-            span->SetStatus(status, phaseErrorDescription(name, error_type, error_reason));
+            span->SetStatus(status, error_description ? error_description :
+                                                        phaseErrorDescription(name, error_type, error_reason));
             if (error_type != nullptr && error_type[0] != '\0') {
                 span->SetAttribute(kAttrErrorType, error_type);
             }
@@ -191,6 +197,74 @@ inline void synthesizeChildSpan(const opentelemetry::nostd::shared_ptr<opentelem
     } catch (...) {
         // fail-open: telemetry must never break inference
     }
+}
+
+// The pipeline stages partition a single request's enqueue-to-first-token
+// interval. Previous-batch release is not a request lifecycle milestone.
+inline void synthesizePrefillPipelineStages(
+    const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& parent_span,
+    const PhaseTiming& timing,
+    bool request_ok) {
+    const bool no_token = timing.prefill_only && !timing.first_token_committed;
+    const int64_t boundaries[] = {
+        timing.scheduler_enqueue_time_us,
+        timing.prefill_load_admission_time_us,
+        timing.prefill_ready_publish_us,
+        timing.prefill_candidate_join_us,
+        timing.prefill_dispatch_time_us,
+        timing.prefill_forward_time_us,
+        no_token ? (timing.generation_done ? timing.generation_done_time_us : 0) :
+                   (timing.first_token_committed ? timing.first_token_time_us : 0),
+    };
+    const struct {
+        const char* name;
+        const char* attribute;
+    } stages[] = {
+        {"prefill_admission_queue", kAttrRtpLlmPrefillAdmissionQueueWaitUs},
+        {"prefill_kv_cache_acquire", kAttrRtpLlmPrefillKvCacheAcquireWallUs},
+        {"prefill_ready_to_candidate", kAttrRtpLlmPrefillReadyToCandidateUs},
+        {"prefill_candidate_to_claim", kAttrRtpLlmPrefillCandidateToClaimUs},
+        {"prefill_final_prepare", kAttrRtpLlmPrefillFinalPrepareWallUs},
+        {no_token ? "prefill_forward_to_done" : "prefill_forward_to_first_token",
+         no_token ? kAttrRtpLlmPrefillForwardToDoneUs : kAttrRtpLlmPrefillForwardToFirstTokenUs},
+    };
+    try {
+        const auto end = timing.synthesis_end_time_us;
+        if (boundaries[0] < timing.begin_time_us || boundaries[0] > end) {
+            if (request_ok) {
+                parent_span->SetAttribute(kAttrRtpLlmPrefillTimingError, "pipeline_enqueue_invalid");
+            }
+            return;
+        }
+        for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+            const auto start = boundaries[i];
+            const auto next = boundaries[i + 1];
+            if (next == 0) {
+                // Only a missing suffix on a failed request denotes an
+                // unfinished phase. A hole before a later milestone is invalid.
+                const bool later_recorded = std::any_of(boundaries + i + 2, std::end(boundaries),
+                                                        [](int64_t value) { return value != 0; });
+                if (!request_ok && !later_recorded) {
+                    const char* description = errorTypeIs(timing.error_type, "Cancelled") ? "Request cancelled" :
+                                              errorTypeIs(timing.error_type, "DeadlineExceeded") ?
+                                                  "Request deadline exceeded" : "Request phase failed";
+                    synthesizeChildSpan(parent_span, stages[i].name, start, end - start,
+                                        timing.request_id, nullptr,
+                                        opentelemetry::trace::StatusCode::kError, true, timing.error_type,
+                                        -1, nullptr, description);
+                } else {
+                    parent_span->SetAttribute(kAttrRtpLlmPrefillTimingError, "pipeline_milestone_missing");
+                }
+                return;
+            }
+            if (next < start || next > end) {
+                parent_span->SetAttribute(kAttrRtpLlmPrefillTimingError, "pipeline_milestone_order_invalid");
+                return;
+            }
+            parent_span->SetAttribute(stages[i].attribute, next - start);
+            synthesizeChildSpan(parent_span, stages[i].name, start, next - start, timing.request_id, nullptr);
+        }
+    } catch (...) {}
 }
 
 }  // namespace detail
@@ -261,7 +335,17 @@ inline void synthesizePhaseSpans(const opentelemetry::nostd::shared_ptr<opentele
             parent_span->SetAttribute(kAttrRtpLlmPrefillCacheExposedWaitUs, timing.cache_exposed_wait_us);
         } catch (...) {}
     }
-    if (role == PhaseRole::Prefill) {
+    // Local RPC fallback on a physical PREFILL node still uses its pipeline.
+    // True Fusion and Decode must keep their legacy phase contracts.
+    const bool pipeline = role != PhaseRole::Decode && timing.prefill_pipeline;
+    if (pipeline) {
+        detail::synthesizePrefillPipelineStages(parent_span, timing, request_ok);
+        if (timing.cache_exposed_wait_us == 0 && timing.running_started) {
+            try {
+                parent_span->SetAttribute(kAttrRtpLlmPrefillCacheExposedWaitUs, int64_t{0});
+            } catch (...) {}
+        }
+    } else if (role == PhaseRole::Prefill) {
         const auto ready = timing.prefill_ready_publish_us;
         const auto join = timing.prefill_candidate_join_us;
         const auto claim = timing.prefill_dispatch_time_us;
@@ -275,7 +359,7 @@ inline void synthesizePhaseSpans(const opentelemetry::nostd::shared_ptr<opentele
     // Enqueue-to-CanRun is independently valid even if later engine milestones
     // are missing. Keep the observable queue time instead of dropping all phases.
     bool prefill_timeline_valid = false;
-    if (role != PhaseRole::Decode) {
+    if (role != PhaseRole::Decode && !pipeline) {
         const auto enqueue       = timing.scheduler_enqueue_time_us;
         const auto can_run       = timing.can_run_time_us;
         const auto kv_ready      = timing.kv_ready_time_us;

@@ -197,6 +197,7 @@ void GenerateStream::resetBeginTime(int64_t begin_time_us) {
     kv_ready_time_us_                  = 0;
     prefill_early_prepare_done_us_     = 0;
     prefill_candidate_join_us_          = 0;
+    prefill_pipeline_                 = false;
     prefill_load_admission_time_us_   = 0;
     prefill_previous_release_us_       = 0;
     prefill_previous_release_recorded_ = false;
@@ -1037,11 +1038,9 @@ void GenerateStream::recordPrefillCandidateJoinTime(int64_t time_us, bool ordina
     }
 }
 
-void GenerateStream::recordPrefillLoadAdmissionTime(int64_t time_us) {
+void GenerateStream::markPrefillPipeline() {
     std::lock_guard<std::mutex> lock(*mutex_);
-    if (prefill_load_admission_time_us_ == 0) {
-        prefill_load_admission_time_us_ = time_us;
-    }
+    prefill_pipeline_ = true;
 }
 
 void GenerateStream::recordPrefillPreviousReleaseTime(int64_t time_us) {
@@ -1201,7 +1200,9 @@ bool GenerateStream::claimForExecution(int64_t claim_time_us) {
                             has_lease,
                             released);
     generate_status_->claimPrefill();
-    prefill_dispatch_time_us_ = claim_time_us;
+    if (prefill_dispatch_time_us_ == 0) {
+        prefill_dispatch_time_us_ = claim_time_us;
+    }
     consumer_cv_->notify_all();
     return true;
 }
@@ -1227,6 +1228,8 @@ StreamState GenerateStream::advanceState(bool prepare_prefill, bool* allocation_
             && !hasEventWithoutLock(StreamEvents::PrefillPreparationStarted)) {
             reportEventWithoutLock(StreamEvents::PrefillPreparationStarted);
             recordCanRunTime();  // Preserve the old worker-start timestamp and metric names.
+            prefill_pipeline_ = true;
+            prefill_load_admission_time_us_ = can_run_time_us_;
         }
         const bool was_deferred = allocation_resolved && old_status == StreamState::LOADING_CACHE
                                   && stream_cache_resource_->hasDeferredKvAllocation();
@@ -2488,6 +2491,8 @@ GenerateStream::TimeInfo GenerateStream::getTimeInfo() {
     time_info.generation_done_time_us     = generation_done_time_us_;
     time_info.scheduler_enqueue_time_us   = scheduler_enqueue_time_us_;
     time_info.can_run_time_us             = can_run_time_us_;
+    time_info.prefill_pipeline           = prefill_pipeline_;
+    time_info.prefill_only               = generateConfig()->isPrefillOnly();
     time_info.prefill_load_admission_time_us = prefill_load_admission_time_us_;
     time_info.loading_cache_start_time_us = loading_cache_start_time_us_;
     time_info.kv_ready_time_us            = kv_ready_time_us_;

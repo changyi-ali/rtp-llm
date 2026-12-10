@@ -292,6 +292,14 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineGroupedReadyKeepsSurvivingMembers) {
     ASSERT_TRUE(scheduler->prepareQueuedPrefill(discarded, false));
     ASSERT_EQ(cancelled->getStatus(), StreamState::READY);
     ASSERT_EQ(survivor->getStatus(), StreamState::READY);
+    for (const auto& stream : {cancelled, survivor}) {
+        const auto timing = stream->getTimeInfo();
+        EXPECT_TRUE(timing.prefill_pipeline);
+        EXPECT_GT(timing.scheduler_enqueue_time_us, 0);
+        EXPECT_GE(timing.prefill_load_admission_time_us, timing.scheduler_enqueue_time_us);
+        EXPECT_EQ(timing.prefill_load_admission_time_us, timing.can_run_time_us);
+        EXPECT_GE(timing.prefill_ready_publish_us, timing.prefill_load_admission_time_us);
+    }
     EXPECT_TRUE(cancelled->hasPendingAsyncBookkeeping());
     EXPECT_TRUE(survivor->hasPendingAsyncBookkeeping());
     cancelled->reportError(ErrorCode::CANCELLED, "cancel grouped row before claim");
@@ -371,7 +379,10 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineQueueMetricsReportWithoutTelemetry) 
     kmonitor::MinMaxCalculator candidate_to_claim;
     for (const auto& stream : {a, b}) {
         const auto time = stream->getTimeInfo();
-        ASSERT_GT(time.prefill_ready_publish_us, 0);
+        ASSERT_TRUE(time.prefill_pipeline);
+        ASSERT_GE(time.prefill_load_admission_time_us, time.scheduler_enqueue_time_us);
+        ASSERT_EQ(time.prefill_load_admission_time_us, time.can_run_time_us);
+        ASSERT_GE(time.prefill_ready_publish_us, time.prefill_load_admission_time_us);
         ASSERT_GE(time.prefill_candidate_join_us, time.prefill_ready_publish_us);
         ASSERT_GE(time.prefill_dispatch_time_us, time.prefill_candidate_join_us);
         ready_to_candidate.Add(time.prefill_candidate_join_us - time.prefill_ready_publish_us);
@@ -1460,6 +1471,45 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineSerialContinuationCompletesWithoutOt
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(stream->isFinished());
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineRetiresMarkedRequestsBeforeLoadAdmission) {
+    auto scheduler = createScheduler(2, 0, 0, true);
+    auto cancelled = createStream({1, 2, 3}, false, false, 1, {}, RoleType::PREFILL);
+    auto timed_out = createStream({4, 5, 6}, false, false, 1, {}, RoleType::PREFILL);
+    timed_out->generateConfig()->timeout_ms = 1;
+    timed_out->resetBeginTime(autil::TimeUtility::currentTimeInMicroSeconds() - 1000000);
+    for (const auto& stream : {cancelled, timed_out}) {
+        // Same stream API as NormalEngine::prepareStreamForEnqueue.
+        stream->markPrefillPipeline();
+        ASSERT_TRUE(scheduler->enqueue(stream).ok());
+    }
+    cancelled->reportError(ErrorCode::CANCELLED, "cancel before load admission");
+    {
+        std::lock_guard<std::mutex> lock(scheduler->lock_);
+        scheduler->retireInvalidPrefill();
+    }
+    EXPECT_EQ(cancelled->statusInfo().code(), ErrorCode::CANCELLED);
+    EXPECT_EQ(timed_out->statusInfo().code(), ErrorCode::GENERATE_TIMEOUT);
+    for (const auto& stream : {cancelled, timed_out}) {
+        EXPECT_EQ(stream->getStatus(), StreamState::FINISHED);
+        const auto timing = stream->getTimeInfo();
+        EXPECT_TRUE(timing.prefill_pipeline);
+        EXPECT_GE(timing.scheduler_enqueue_time_us, timing.begin_time_us);
+        EXPECT_GT(timing.scheduler_enqueue_time_us, 0);
+        EXPECT_EQ(timing.prefill_load_admission_time_us, 0);
+        EXPECT_EQ(timing.can_run_time_us, 0);
+        EXPECT_EQ(timing.prefill_ready_publish_us, 0);
+        EXPECT_EQ(timing.prefill_candidate_join_us, 0);
+        EXPECT_EQ(timing.prefill_dispatch_time_us, 0);
+        EXPECT_EQ(timing.prefill_forward_time_us, 0);
+        EXPECT_EQ(stream->curBlocksNum(), 0);
+        EXPECT_FALSE(stream->hasPendingAsyncBookkeeping());
+    }
+    EXPECT_TRUE(scheduler->waiting_streams_.empty());
+    EXPECT_EQ(scheduler->countInitedKVCacheStreams(), 0);
+    ASSERT_TRUE(scheduler->stop().ok());
+    ASSERT_TRUE(scheduler->finalizeStop().ok());
 }
 
 TEST_F(FIFOSchedulerAsyncCacheTest, PipelineRetiresCancelledWaitersWhileLoadBudgetIsExhausted) {

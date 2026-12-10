@@ -258,6 +258,256 @@ TEST_F(PhaseSpanSynthesizerTest, PrefillAsyncPreparationSplitsPreviousBatchWait)
     EXPECT_EQ(prefill->GetStartTime().time_since_epoch().count(), int64_t(1011000) * 1000);
 }
 
+TEST_F(PhaseSpanSynthesizerTest, PrefillPipelineStagesPartitionRequestLatency) {
+    auto parent = createParentSpan("parent");
+    auto timing = completedTiming(1000000, 1005500, 1015000, 1016000, 1017000);
+    timing.prefill_pipeline = true;
+    timing.scheduler_enqueue_time_us = 1000500;
+    timing.prefill_load_admission_time_us = 1001000;
+    timing.can_run_time_us = 1001000;
+    timing.kv_ready_time_us = 1005000;
+    timing.prefill_ready_publish_us = 1005500;
+    timing.prefill_candidate_join_us = 1009000;
+    timing.prefill_dispatch_time_us = 1011000;
+    timing.prefill_forward_time_us = 1012000;
+    // Prior batch releases before B is even formed: its timestamp must not
+    // make ready/candidate queueing appear to be executor preparation.
+    timing.prefill_previous_release_us = 1007000;
+    timing.prefill_early_prepare_done_us = 1009000;
+    synthesizePhaseSpans(parent, timing, PhaseRole::Prefill, true);
+    parent->End();
+    ASSERT_TRUE(TelemetryRuntime::shutdown(5000));
+    auto spans = span_data_->GetSpans();
+    const auto* exported_parent = findSpan(spans, "parent");
+    ASSERT_NE(exported_parent, nullptr);
+    const struct {
+        const char* name;
+        const char* attribute;
+        int64_t duration;
+    } expected[] = {
+        {"prefill_admission_queue", kAttrRtpLlmPrefillAdmissionQueueWaitUs, 500},
+        {"prefill_kv_cache_acquire", kAttrRtpLlmPrefillKvCacheAcquireWallUs, 4500},
+        {"prefill_ready_to_candidate", kAttrRtpLlmPrefillReadyToCandidateUs, 3500},
+        {"prefill_candidate_to_claim", kAttrRtpLlmPrefillCandidateToClaimUs, 2000},
+        {"prefill_final_prepare", kAttrRtpLlmPrefillFinalPrepareWallUs, 1000},
+        {"prefill_forward_to_first_token", kAttrRtpLlmPrefillForwardToFirstTokenUs, 3000},
+    };
+    auto cursor = timing.scheduler_enqueue_time_us;
+    for (const auto& stage : expected) {
+        const auto* span = findSpan(spans, stage.name);
+        ASSERT_NE(span, nullptr) << stage.name;
+        EXPECT_EQ(span->GetStartTime().time_since_epoch().count(), cursor * 1000);
+        EXPECT_EQ(span->GetDuration().count(), stage.duration * 1000);
+        EXPECT_EQ(getInt64Attribute(exported_parent, stage.attribute), stage.duration);
+        cursor += stage.duration;
+    }
+    EXPECT_EQ(cursor, timing.first_token_time_us);
+    EXPECT_EQ(findSpan(spans, "prefill_early_batch_prepare"), nullptr);
+    EXPECT_EQ(findSpan(spans, "prefill_previous_batch_wait"), nullptr);
+    EXPECT_EQ(getStringAttribute(exported_parent, kAttrRtpLlmPrefillTimingError), "");
+    EXPECT_NE(findSpan(spans, "wait"), nullptr);
+    EXPECT_NE(findSpan(spans, "prefill"), nullptr);
+}
+
+TEST_F(PhaseSpanSynthesizerTest, PrefillPipelineNoTokenRequestEndsAtGenerationDone) {
+    auto parent = createParentSpan("parent");
+    auto timing = completedTiming(1000000, 1005000, 0, 1015000, 1017000);
+    timing.prefill_pipeline = true;
+    timing.prefill_only = true;
+    timing.first_token_committed = false;
+    timing.scheduler_enqueue_time_us = 1000500;
+    timing.prefill_load_admission_time_us = 1001000;
+    timing.prefill_ready_publish_us = 1005000;
+    timing.prefill_candidate_join_us = 1009000;
+    timing.prefill_dispatch_time_us = 1011000;
+    timing.prefill_forward_time_us = 1012000;
+    synthesizePhaseSpans(parent, timing, PhaseRole::Fusion, true);
+    parent->End();
+    ASSERT_TRUE(TelemetryRuntime::shutdown(5000));
+    auto spans = span_data_->GetSpans();
+    const auto* exported_parent = findSpan(spans, "parent");
+    ASSERT_NE(exported_parent, nullptr);
+    EXPECT_EQ(getStringAttribute(exported_parent, kAttrRtpLlmPrefillTimingError), "");
+    EXPECT_EQ(findSpan(spans, "prefill_forward_to_first_token"), nullptr);
+    const auto* execution = findSpan(spans, "prefill_forward_to_done");
+    ASSERT_NE(execution, nullptr);
+    EXPECT_EQ(execution->GetDuration().count(), int64_t(3000) * 1000);
+    EXPECT_EQ(getInt64Attribute(exported_parent, kAttrRtpLlmPrefillForwardToDoneUs), 3000);
+}
+
+TEST_F(PhaseSpanSynthesizerTest, PrefillPipelineCancellationRetainsCompletedStages) {
+    auto parent = createParentSpan("parent");
+    PhaseTiming timing;
+    timing.prefill_pipeline = true;
+    timing.begin_time_us = 1000000;
+    timing.scheduler_enqueue_time_us = 1000500;
+    timing.prefill_load_admission_time_us = 1001000;
+    timing.prefill_ready_publish_us = 1005000;
+    timing.running_started = true;
+    timing.running_started_time_us = 1005000;
+    timing.prefill_candidate_join_us = 1005000; // Zero-length stage.
+    timing.synthesis_end_time_us = 1010000;
+    timing.error_type = "Cancelled";
+    synthesizePhaseSpans(parent, timing, PhaseRole::Prefill, false);
+    parent->End();
+    ASSERT_TRUE(TelemetryRuntime::shutdown(5000));
+    auto spans = span_data_->GetSpans();
+    const auto* exported_parent = findSpan(spans, "parent");
+    ASSERT_NE(exported_parent, nullptr);
+    EXPECT_NE(findSpan(spans, "prefill_admission_queue"), nullptr);
+    EXPECT_NE(findSpan(spans, "prefill_kv_cache_acquire"), nullptr);
+    EXPECT_EQ(findSpan(spans, "prefill_ready_to_candidate"), nullptr);
+    EXPECT_EQ(getInt64Attribute(exported_parent, kAttrRtpLlmPrefillReadyToCandidateUs), 0);
+    const auto* blocked = findSpan(spans, "prefill_candidate_to_claim");
+    ASSERT_NE(blocked, nullptr);
+    EXPECT_EQ(blocked->GetDuration().count(), int64_t(5000) * 1000);
+    EXPECT_EQ(blocked->GetStatus(), trace_api::StatusCode::kError);
+    EXPECT_EQ(blocked->GetDescription(), "Request cancelled");
+    EXPECT_EQ(getStringAttribute(blocked, kAttrErrorType), "Cancelled");
+    EXPECT_TRUE(getBoolAttribute(blocked, kAttrRtpLlmPhaseTruncated));
+    EXPECT_EQ(findSpan(spans, "prefill_final_prepare"), nullptr);
+    EXPECT_EQ(findSpan(spans, "prefill_forward_to_first_token"), nullptr);
+}
+
+TEST_F(PhaseSpanSynthesizerTest, PrefillPipelineFailureBeforeAdmission) {
+    const struct {
+        const char* type;
+        const char* description;
+    } errors[] = {
+        {"Cancelled", "Request cancelled"},
+        {"DeadlineExceeded", "Request deadline exceeded"},
+        {"DependencyFailure", "Request phase failed"},
+    };
+    for (const auto& error : errors) {
+        SCOPED_TRACE(error.type);
+        restartWithWorldRank(0);
+        auto parent = createParentSpan("parent");
+        PhaseTiming timing;
+        timing.prefill_pipeline = true;
+        timing.begin_time_us = 1000000;
+        timing.scheduler_enqueue_time_us = 1000500;
+        timing.synthesis_end_time_us = 1010000;
+        timing.error_type = error.type;
+        synthesizePhaseSpans(parent, timing, PhaseRole::Prefill, false);
+        parent->End();
+        ASSERT_TRUE(TelemetryRuntime::shutdown(5000));
+        auto spans = span_data_->GetSpans();
+        const auto* admission = findSpan(spans, "prefill_admission_queue");
+        ASSERT_NE(admission, nullptr);
+        EXPECT_EQ(admission->GetStartTime().time_since_epoch().count(), int64_t(1000500) * 1000);
+        EXPECT_EQ(admission->GetDuration().count(), int64_t(9500) * 1000);
+        EXPECT_EQ(admission->GetStatus(), trace_api::StatusCode::kError);
+        EXPECT_EQ(admission->GetDescription(), error.description);
+        EXPECT_EQ(getStringAttribute(admission, kAttrErrorType), error.type);
+        EXPECT_TRUE(getBoolAttribute(admission, kAttrRtpLlmPhaseTruncated));
+        EXPECT_EQ(findSpan(spans, "prefill_kv_cache_acquire"), nullptr);
+        EXPECT_EQ(findSpan(spans, "prefill_ready_to_candidate"), nullptr);
+        EXPECT_EQ(findSpan(spans, "prefill_candidate_to_claim"), nullptr);
+        EXPECT_EQ(findSpan(spans, "prefill_final_prepare"), nullptr);
+        EXPECT_EQ(findSpan(spans, "prefill_forward_to_first_token"), nullptr);
+        EXPECT_EQ(findSpan(spans, "prefill_forward_to_done"), nullptr);
+        const auto* exported_parent = findSpan(spans, "parent");
+        ASSERT_NE(exported_parent, nullptr);
+        EXPECT_EQ(getStringAttribute(exported_parent, kAttrRtpLlmPrefillTimingError), "");
+    }
+}
+
+TEST_F(PhaseSpanSynthesizerTest, PrefillOffAndDecodeKeepLegacyFailureDescription) {
+    for (auto role : {PhaseRole::Prefill, PhaseRole::Decode}) {
+        restartWithWorldRank(0);
+        auto parent = createParentSpan("parent");
+        PhaseTiming timing;
+        // Even a marked Decode request must ignore the Prefill pipeline.
+        timing.prefill_pipeline = role == PhaseRole::Decode;
+        timing.begin_time_us = 1000000;
+        timing.scheduler_enqueue_time_us = 1000500;
+        timing.synthesis_end_time_us = 1010000;
+        timing.error_type = "DeadlineExceeded";
+        synthesizePhaseSpans(parent, timing, role, false);
+        parent->End();
+        ASSERT_TRUE(TelemetryRuntime::shutdown(5000));
+        auto spans = span_data_->GetSpans();
+        ASSERT_EQ(spans.size(), 2u);
+        const auto* wait = findSpan(spans, "wait");
+        ASSERT_NE(wait, nullptr);
+        EXPECT_EQ(wait->GetStatus(), trace_api::StatusCode::kError);
+        EXPECT_EQ(wait->GetDescription(), "Request deadline was exceeded while waiting for execution");
+        EXPECT_EQ(wait->GetDuration().count(), int64_t(10000) * 1000);
+        EXPECT_TRUE(getBoolAttribute(wait, kAttrRtpLlmPhaseTruncated));
+        EXPECT_EQ(findSpan(spans, "prefill_admission_queue"), nullptr);
+    }
+}
+
+TEST_F(PhaseSpanSynthesizerTest, PrefillPipelineInvalidMilestoneKeepsOnlyValidPrefix) {
+    const char* names[] = {
+        "prefill_admission_queue", "prefill_kv_cache_acquire", "prefill_ready_to_candidate",
+        "prefill_candidate_to_claim", "prefill_final_prepare", "prefill_forward_to_first_token",
+    };
+    for (size_t invalid_stage : {1u, 3u, 4u}) {
+        SCOPED_TRACE(names[invalid_stage]);
+        restartWithWorldRank(0);
+        auto parent = createParentSpan("parent");
+        auto timing = completedTiming(1000000, 1005500, 1015000, 1016000, 1017000);
+        timing.prefill_pipeline = true;
+        timing.scheduler_enqueue_time_us = 1000500;
+        timing.prefill_load_admission_time_us = 1001000;
+        timing.prefill_ready_publish_us = 1005500;
+        timing.prefill_candidate_join_us = 1009000;
+        timing.prefill_dispatch_time_us = 1011000;
+        timing.prefill_forward_time_us = 1012000;
+        if (invalid_stage == 1) {
+            timing.prefill_ready_publish_us = 1000999;
+        } else if (invalid_stage == 3) {
+            timing.prefill_dispatch_time_us = 1008999;
+        } else {
+            timing.prefill_forward_time_us = timing.synthesis_end_time_us + 1;
+        }
+        synthesizePhaseSpans(parent, timing, PhaseRole::Prefill, true);
+        parent->End();
+        ASSERT_TRUE(TelemetryRuntime::shutdown(5000));
+        auto spans = span_data_->GetSpans();
+        const auto* exported_parent = findSpan(spans, "parent");
+        ASSERT_NE(exported_parent, nullptr);
+        EXPECT_EQ(getStringAttribute(exported_parent, kAttrRtpLlmPrefillTimingError),
+                  "pipeline_milestone_order_invalid");
+        const int64_t durations[] = {500, 4500, 3500, 2000};
+        auto cursor = timing.scheduler_enqueue_time_us;
+        for (size_t i = 0; i < std::size(names); ++i) {
+            const auto* span = findSpan(spans, names[i]);
+            if (i < invalid_stage) {
+                ASSERT_NE(span, nullptr) << names[i];
+                EXPECT_EQ(span->GetStartTime().time_since_epoch().count(), cursor * 1000);
+                EXPECT_EQ(span->GetDuration().count(), durations[i] * 1000);
+                cursor += durations[i];
+            } else {
+                EXPECT_EQ(span, nullptr) << names[i];
+            }
+        }
+    }
+}
+
+TEST_F(PhaseSpanSynthesizerTest, PrefillPipelineMissingMilestoneDoesNotInventWait) {
+    auto parent = createParentSpan("parent");
+    auto timing = completedTiming(1000000, 1005000, 1015000, 1016000, 1017000);
+    timing.prefill_pipeline = true;
+    timing.scheduler_enqueue_time_us = 1000500;
+    timing.prefill_load_admission_time_us = 1001000;
+    timing.prefill_ready_publish_us = 1005000;
+    timing.prefill_dispatch_time_us = 1011000;
+    timing.prefill_forward_time_us = 1012000;
+    synthesizePhaseSpans(parent, timing, PhaseRole::Prefill, true);
+    parent->End();
+    ASSERT_TRUE(TelemetryRuntime::shutdown(5000));
+    auto spans = span_data_->GetSpans();
+    const auto* exported_parent = findSpan(spans, "parent");
+    ASSERT_NE(exported_parent, nullptr);
+    EXPECT_NE(findSpan(spans, "prefill_admission_queue"), nullptr);
+    EXPECT_NE(findSpan(spans, "prefill_kv_cache_acquire"), nullptr);
+    EXPECT_EQ(findSpan(spans, "prefill_ready_to_candidate"), nullptr);
+    EXPECT_EQ(findSpan(spans, "prefill_final_prepare"), nullptr);
+    EXPECT_EQ(getStringAttribute(exported_parent, kAttrRtpLlmPrefillTimingError), "pipeline_milestone_missing");
+}
+
 TEST_F(PhaseSpanSynthesizerTest, PrefillAsyncPreparationPastReleaseMovesTailToFinalPrepare) {
     auto parent                             = createParentSpan("parent");
     auto timing                             = completedTiming(1000000, 1011000, 1015000, 1016000, 1017000);

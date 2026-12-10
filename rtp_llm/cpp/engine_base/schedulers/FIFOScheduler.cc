@@ -1080,10 +1080,6 @@ void FIFOScheduler::admitPrefillHead(bool retry_capacity) {
                 || !loading_cache_group_queue_.empty())) {
             return;
         }
-        if (before == StreamState::WAITING && !stream->hasEvent(StreamEvents::PrefillPreparationStarted)
-            && telemetry::TelemetryRuntime::isActive()) {
-            stream->recordPrefillLoadAdmissionTime(autil::TimeUtility::currentTimeInMicroSeconds());
-        }
         const bool observe_admission   = !stream->hasEvent(StreamEvents::LoadInitiated);
         bool allocation_resolved = false;
         StreamState state;
