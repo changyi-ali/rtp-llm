@@ -443,6 +443,24 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
 
         # Extract new token IDs from this iteration
         new_token_ids = status.output_ids[len(status.last_output_ids) :]
+        return await self._process_output_ids(
+            status,
+            new_token_ids,
+            output,
+            stop_words_str,
+            stop_word_slice_list,
+            is_streaming,
+        )
+
+    async def _process_output_ids(
+        self,
+        status: StreamStatus,
+        new_token_ids: List[int],
+        output: GenerateOutput,
+        stop_words_str: List[str],
+        stop_word_slice_list: List[str],
+        is_streaming: bool,
+    ) -> OutputDelta:
         normalizer = TokenNormalizer(self.tokenizer)
 
         collected_deltas, normalizer_yielded = await self._process_normalized_tokens(

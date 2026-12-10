@@ -84,6 +84,9 @@ class V41StreamStatus(StreamStatus):
     def __init__(self, request, options):
         super().__init__(request)
         self.call_prefix = uuid.uuid4().hex
+        self.pending_token_ids: list[int] = []
+        self.emitted_plain_chars = 0
+        self.pending_pieces: list[tuple[str, bool]] = []
         self.parser = V41StreamParser(
             thinking=options.thinking,
             parse_tools=bool(options.tools),
@@ -91,6 +94,49 @@ class V41StreamStatus(StreamStatus):
             json_output=options.json_output,
             stop=options.stop,
         )
+
+    def _decode_plain(self, tokenizer, *, before_added_token):
+        if not self.pending_token_ids:
+            return ""
+        text = tokenizer.decode(self.pending_token_ids, skip_special_tokens=False)
+        start = self.emitted_plain_chars
+        if text.endswith("\ufffd") and not before_added_token:
+            # A byte-level BPE run can end midway through a character. Emit its
+            # stable prefix even if the backend finishes before the next byte.
+            text = text.rstrip("\ufffd")
+            self.emitted_plain_chars = len(text)
+        else:
+            self.pending_token_ids.clear()
+            self.emitted_plain_chars = 0
+        return text[start:]
+
+    def decode_pieces(self, token_ids, tokenizer, added_token_ids):
+        # Recipe decodes each added token separately. Ordinary byte tokens may
+        # need the next backend chunk to complete a UTF-8 character.
+        pieces = []
+        for token_id in token_ids:
+            if token_id in added_token_ids:
+                if plain := self._decode_plain(tokenizer, before_added_token=True):
+                    pieces.append((plain, False))
+                pieces.append(
+                    (tokenizer.decode([token_id], skip_special_tokens=False), True)
+                )
+            else:
+                self.pending_token_ids.append(token_id)
+        if plain := self._decode_plain(tokenizer, before_added_token=False):
+            pieces.append((plain, False))
+        return pieces
+
+    def parse_visible_pieces(self, length):
+        # Engine stop words can buffer several pieces or truncate the last one.
+        events = []
+        for text, is_special in self.pending_pieces:
+            if length <= 0:
+                break
+            events.extend(self.parser.feed(text[:length], is_special=is_special))
+            length -= len(text)
+        self.pending_pieces.clear()
+        return events
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
@@ -269,6 +315,36 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
             tool_calls=list(calls.values()) or None,
         )
 
+    async def _process_output_ids(
+        self,
+        status,
+        new_token_ids,
+        output,
+        stop_words_str,
+        stop_word_slice_list,
+        is_streaming,
+    ):
+        # Keep token provenance until the V4.1 parser sees the decoded pieces.
+        # The shared text normalizer otherwise drops the distinction here.
+        pieces = status.decode_pieces(
+            new_token_ids,
+            self.tokenizer.get_real_tokenizer().backend_tokenizer,
+            self.prompt_tokenizer.added_token_ids,
+        )
+        status.last_output_ids = status.output_ids
+        if not pieces:
+            return await self._create_empty_delta(output.aux_info)
+        status.pending_pieces.extend(pieces)
+        delta = await self._process_single_token_delta(
+            status,
+            "".join(text for text, _ in pieces),
+            output,
+            stop_words_str,
+            stop_word_slice_list,
+            is_streaming,
+        )
+        return delta or await self._create_empty_delta(output.aux_info)
+
     async def _process_single_token_delta(
         self,
         status,
@@ -285,7 +361,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         status.delta_output_string = text if should_buffer else ""
         if should_buffer:
             return None
-        events = status.parser.feed(text)
+        events = status.parse_visible_pieces(len(text))
         if status.parser.stopped:
             status.finish_reason = FinisheReason.stop
         if not events:
@@ -301,9 +377,13 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     async def _flush_buffer(
         self, buffer_list, stop_words_str, is_streaming, think_status_list
     ):
+        if buffer_list[0].request.logprobs:
+            return await super()._flush_buffer(
+                buffer_list, stop_words_str, is_streaming, think_status_list
+            )
         items = []
         for status in buffer_list:
-            events = status.parser.feed(status.delta_output_string)
+            events = status.parse_visible_pieces(len(status.delta_output_string))
             events.extend(status.parser.finish())
             status.delta_output_string = ""
             if status.parser.stopped:

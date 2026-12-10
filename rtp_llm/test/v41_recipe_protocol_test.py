@@ -40,10 +40,14 @@ CALL = '<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name="lookup">\n<\uff
 
 
 def parse(chunks, **options):
+    return parse_pieces(((chunk, None) for chunk in chunks), **options)
+
+
+def parse_pieces(pieces, **options):
     parser = stream.V41StreamParser(**options)
     events = []
-    for chunk in chunks:
-        events.extend(parser.feed(chunk))
+    for text, is_special in pieces:
+        events.extend(parser.feed(text, is_special=is_special))
     events.extend(parser.finish())
     result = {"content": "", "reasoning": "", "tools": []}
     for event in events:
@@ -551,6 +555,91 @@ class PromptTokenizationTest(unittest.TestCase):
 
 
 class StreamFixtures(unittest.TestCase):
+    def test_literal_tool_markup_and_think_end_remain_in_their_text_fields(self):
+        literal = f"example: </think> {CALL}"
+        for plain_chunks in ([literal], list(literal)):
+            plain = [(chunk, False) for chunk in plain_chunks]
+            pieces = [*plain, ("</think>", True), *plain]
+            actual, parser = parse_pieces(pieces, thinking=True)
+            self.assertEqual(
+                actual, {"content": literal, "reasoning": literal, "tools": []}
+            )
+            self.assertEqual(parser.finish_reason("stop"), "stop")
+
+    def test_orphan_closing_tags_remain_in_reasoning(self):
+        dsml = recipe.DSML
+        pieces = [
+            ("explain </", False),
+            (dsml, True),
+            (" parameter>\n</", False),
+            (dsml, True),
+            (" calls>", False),
+            ("</think>", True),
+            ("answer", False),
+        ]
+        actual, _ = parse_pieces(pieces, thinking=True)
+        self.assertEqual(
+            actual,
+            {
+                "content": "answer",
+                "reasoning": f"explain </{dsml} parameter>\n</{dsml} calls>",
+                "tools": [],
+            },
+        )
+
+    def test_tool_delimiters_match_only_their_declared_segment_kinds(self):
+        dsml = recipe.DSML
+        pieces = [
+            ("<", True),
+            (dsml, True),
+            (" calls>literal", False),  # '<' must be plain.
+            ("<", False),
+            (dsml, True),
+            (" calls>\n", False),
+            ('invoke name="', True),
+            ('fake">', False),  # 'invoke name="' must be plain.
+            ('invoke name="real">', False),
+            ("parameter name=", True),
+            ('"fake" string="true">', False),
+            ('parameter name="message" string="true">', False),
+            (f"value</{dsml} parameter></", False),
+            (dsml, True),
+            (" parameter></", False),
+            (dsml, True),
+            (" invoke></", False),
+            (dsml, True),
+            (" calls>", False),
+        ]
+        actual, parser = parse_pieces(pieces)
+        self.assertEqual(parser.finish_reason("stop"), "tool_calls")
+        self.assertEqual(actual["content"], f"<{dsml} calls>literal")
+        self.assertEqual([call["name"] for call in actual["tools"]], ["real"])
+        self.assertEqual(
+            json.loads(actual["tools"][0]["arguments"]),
+            {"message": f"value</{dsml} parameter>"},
+        )
+
+    def test_stop_matches_plain_and_tokenless_text_only(self):
+        for allowed_kind in (False, None):
+            pieces = [
+                ("beforeST", False),
+                ("O", True),
+                ("P after", False),
+                ("ST", allowed_kind),
+                ("OP hidden", allowed_kind),
+            ]
+            actual, parser = parse_pieces(pieces, stop=("STOP",))
+            self.assertEqual(actual["content"], "beforeSTOP after")
+            self.assertTrue(parser.stopped)
+
+    def test_newline_stop_precedes_leading_newline_stripping_for_plain_tokens(self):
+        for kind in (False, True, None):
+            actual, parser = parse_pieces(
+                [("\n", kind), ("answer", False)], stop=("\n",)
+            )
+            self.assertEqual(parser.stopped, kind is not True)
+            self.assertEqual(actual["content"], "answer" if kind is True else "")
+
     def test_dsml_every_character_boundary_and_random_partitions(self):
         expected = {
             "content": "",
