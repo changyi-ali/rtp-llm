@@ -37,6 +37,82 @@ protected:
 // invokeRejectionSampling tests
 // ─────────────────────────────────────────────────────────────────────────────
 
+// The full-block probabilities in this two-token example are multiples of
+// 1/7, and the interior stop probabilities are multiples of 1/3. Enumerate
+// all verifier outcomes for every proposed block to check the joint law.
+TEST_F(SpeculativeSamplingKernelTest, BlockVerificationPreservesConditionalTargetDistribution) {
+    constexpr int K = 2, V = 2, trials = 7 * 3, B = V * V * trials;
+    auto          rows        = torch::arange(B, intCuda());
+    auto          first       = rows.floor_divide(2 * trials);
+    auto          second      = rows.floor_divide(trials).remainder(2);
+    auto          draft_ids   = torch::stack({first, second}, 1);
+    auto          q           = torch::tensor({{0.5f, 0.5f}, {0.125f, 0.875f}}, floatCuda()).repeat({B, 1, 1});
+    auto          p_first     = torch::tensor({0.25f, 0.75f}, floatCuda()).repeat({B, 1});
+    auto          p_next_zero = 0.75f - 0.25f * first.to(torch::kFloat32);
+    auto          p_next      = torch::stack({p_next_zero, 1 - p_next_zero}, 1);
+    auto          bonus       = torch::tensor({1.f, 0.f}, floatCuda()).repeat({B, 1});
+    auto          p           = torch::stack({p_first, p_next, bonus}, 1);
+    auto          u_stop      = (rows.remainder(3).to(torch::kFloat32) + 0.5f) / 3;
+    auto          u_full      = (rows.floor_divide(3).remainder(7).to(torch::kFloat32) + 0.5f) / 7;
+    // Each nonempty residual distribution in this example is a point mass.
+    auto uniforms   = torch::stack({u_stop, u_full, torch::full_like(u_full, 0.5f)}, 1);
+    auto target_ids = torch::zeros({B, K + 1}, intCuda());
+    auto out        = torch::empty_like(target_ids);
+    auto count      = torch::empty({B}, intCuda());
+    auto sample     = torch::ones({B}, boolCuda());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto status = rtp_llm::invokeRejectionSampling<float, int>(q.data_ptr<float>(),
+                                                               draft_ids.data_ptr<int>(),
+                                                               uniforms.data_ptr<float>(),
+                                                               p.data_ptr<float>(),
+                                                               target_ids.data_ptr<int>(),
+                                                               1,
+                                                               out.data_ptr<int>(),
+                                                               count.data_ptr<int>(),
+                                                               sample.data_ptr<bool>(),
+                                                               B,
+                                                               K,
+                                                               V,
+                                                               stream_,
+                                                               false,
+                                                               false,
+                                                               nullptr,
+                                                               false,
+                                                               nullptr,
+                                                               nullptr,
+                                                               nullptr,
+                                                               nullptr,
+                                                               nullptr,
+                                                               true);
+    ASSERT_EQ(status, cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+    out   = out.cpu();
+    count = count.cpu();
+    double observed[V][V]{};
+    for (int row = 0; row < B; ++row) {
+        const double weight = 0.5 * (row / trials % 2 == 0 ? 0.125 : 0.875) / trials;
+        const int    x = out[row][0].item<int>(), produced = count[row].item<int>();
+        ASSERT_TRUE(x == 0 || x == 1);
+        ASSERT_GE(produced, 1);
+        ASSERT_LE(produced, K + 1);
+        if (produced == 1) {
+            // The next round conditions on the correction token. Integrate
+            // its target distribution to obtain the first two output tokens.
+            const double p_zero = x == 0 ? 0.75 : 0.5;
+            observed[x][0] += weight * p_zero;
+            observed[x][1] += weight * (1 - p_zero);
+        } else {
+            const int y = out[row][1].item<int>();
+            ASSERT_TRUE(y == 0 || y == 1);
+            observed[x][y] += weight;
+        }
+    }
+    EXPECT_NEAR(observed[0][0], 0.25 * 0.75, 1e-12);
+    EXPECT_NEAR(observed[0][1], 0.25 * 0.25, 1e-12);
+    EXPECT_NEAR(observed[1][0], 0.75 * 0.5, 1e-12);
+    EXPECT_NEAR(observed[1][1], 0.75 * 0.5, 1e-12);
+}
+
 TEST_F(SpeculativeSamplingKernelTest, RejectionSampling_AllAccept) {
     const int batch_size    = 2;
     const int num_spec      = 3;

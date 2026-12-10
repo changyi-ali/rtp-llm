@@ -54,6 +54,7 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/model_rpc/BroadcastManager.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.grpc.pb.h"
+#include "rtp_llm/cpp/config/StaticConfig.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/RemoteCacheConfig.h"
@@ -64,7 +65,60 @@
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/test/MockKVCMClient.h"
 
+namespace {
+std::mutex boundary_collect_mutex;
+std::function<void(std::vector<FunctionResponsePB>&)> boundary_on_collect_responses;
+thread_local std::function<void()> boundary_before_cuda_query;
+cudaError_t boundaryCudaGetDevice(int* device) {
+    if (boundary_before_cuda_query) boundary_before_cuda_query();
+    return ::cudaGetDevice(device); // Keep the real CUDA call and device selection.
+}
+} // namespace
+
 namespace rtp_llm {
+template<class RequestPB, class ResponsePB>
+class BoundaryBroadcastResult {
+public:
+    using Inner = BroadcastResult<RequestPB, ResponsePB>;
+    using DoneCallback = typename Inner::DoneCallback;
+    using WorkerRpcContext = typename Inner::WorkerRpcContext;
+    using RankSnapshot = typename Inner::RankSnapshot;
+
+    BoundaryBroadcastResult(const std::vector<std::shared_ptr<WorkerRpcContext>>& worker_rpc_contexts,
+                            std::optional<int64_t>                                request_id = std::nullopt,
+                            std::string                                           direction  = "unknown",
+                            std::function<void(const std::string&)>               connect_failure_reporter = {}):
+        inner_(std::make_shared<Inner>(
+            worker_rpc_contexts, request_id, std::move(direction), std::move(connect_failure_reporter))) {}
+    explicit BoundaryBroadcastResult(std::shared_ptr<Inner> inner): inner_(std::move(inner)) {}
+
+    bool done() const { return inner_->done(); }
+    bool waitDone(int timeout_ms, bool fatal_on_error = true) { return inner_->waitDone(timeout_ms, fatal_on_error); }
+    void waitDone() { inner_->waitDone(); }
+    bool success() const { return inner_->success(); }
+    bool rpcSucceeded(size_t rank) const { return inner_->rpcSucceeded(rank); }
+    bool deadlineExceeded() const { return inner_->deadlineExceeded(); }
+    std::string failureSummary() const { return inner_->failureSummary(); }
+    void onDone(DoneCallback callback) { inner_->onDone(std::move(callback)); }
+    std::vector<ResponsePB> responses() const {
+        auto res = inner_->responses();
+        if constexpr (std::is_same_v<ResponsePB, FunctionResponsePB>) {
+            std::function<void(std::vector<FunctionResponsePB>&)> hook;
+            {
+                std::lock_guard<std::mutex> lock(boundary_collect_mutex);
+                hook = boundary_on_collect_responses;
+            }
+            if (hook) hook(res);
+        }
+        return res;
+    }
+    std::vector<RankSnapshot> rankSnapshots() const { return inner_->rankSnapshots(); }
+    void finishLocalRank(size_t rank) { inner_->finishLocalRank(rank); }
+
+private:
+    std::shared_ptr<Inner> inner_;
+};
+
 class BoundaryBroadcastManager: public BroadcastManager {
 public:
     using BroadcastManager::BroadcastManager;
@@ -84,29 +138,29 @@ public:
         };
         auto result = BroadcastManager::broadcast<Request, Response>(requests, timeout, gate, id, direction, fatal);
         observed = result;
-        return result;
+        if (!result) {
+            return std::shared_ptr<BoundaryBroadcastResult<Request, Response>>{};
+        }
+        return std::make_shared<BoundaryBroadcastResult<Request, Response>>(std::move(result));
     }
 };
 } // namespace rtp_llm
 
-namespace {
-thread_local std::function<void()> boundary_before_cuda_query;
-cudaError_t boundaryCudaGetDevice(int* device) {
-    if (boundary_before_cuda_query) boundary_before_cuda_query();
-    return ::cudaGetDevice(device); // Keep the real CUDA call and device selection.
-}
-} // namespace
-
 // Compile-time dependency gates exist only in this test translation unit. No
 // production header, submission API, clock or runtime protocol gains a hook.
 #define BroadcastManager BoundaryBroadcastManager
+#define BroadcastResult BoundaryBroadcastResult
 #define cudaGetDevice boundaryCudaGetDevice
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/KVCMSubmissionBoundaryImplementation.inc"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/test/KVCMMockTestBase.h"
 #undef cudaGetDevice
+#undef BroadcastResult
 #undef BroadcastManager
 
 namespace rtp_llm {
+namespace storage_backend_detail {
+void setCompleteTimerSetupHookForTest(void (*hook)()) noexcept;
+}  // namespace storage_backend_detail
 namespace {
 using BoundaryClock = std::chrono::steady_clock;
 
@@ -973,6 +1027,56 @@ TEST_F(KVCMSubmissionBoundaryTest, CompletedDecodePayloadCannotAbortAnUnacknowle
     });
 }
 
+namespace {
+struct ScopedCoreDumpOnException {
+    bool previous = StaticConfig::user_ft_core_dump_on_exception;
+    explicit ScopedCoreDumpOnException(bool value) { StaticConfig::user_ft_core_dump_on_exception = value; }
+    ~ScopedCoreDumpOnException() { StaticConfig::user_ft_core_dump_on_exception = previous; }
+};
+}  // namespace
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeStartWriteFailureIsBufferSafeWithoutAssertAbort) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        Fixture s(true);
+        EXPECT_CALL(*s.client, getWriteLocation(_, _, _, _, _, 300, _))
+            .WillOnce(Invoke([&](const auto&, const auto&, const auto&, const auto&, const auto&, auto, auto) {
+                ++s.starts;
+                return std::make_pair(false, kv_cache_manager::WriteLocation{});
+            }));
+        ASSERT_TRUE(s.submit(s.request(true)));
+        ASSERT_NO_FATAL_FAILURE(s.expectSettled(/*retained=*/true, /*source_unknown=*/false));
+        EXPECT_EQ(s.starts.load(), 1);
+        EXPECT_EQ(s.saves.load(), 0);
+        EXPECT_EQ(s.closes.load(), 0);
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeFinishWriteFailureIsBufferSafeWithoutAssertAbort) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        std::atomic<int> finishes{0};
+        Fixture s(true);
+        s.client->finish_write_result = [&](const auto& mask, const auto& locations) {
+            ++finishes;
+            const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+            EXPECT_NE(offset, nullptr);
+            if (offset) {
+                EXPECT_EQ(*offset, 1u);
+            }
+            EXPECT_TRUE(locations.empty());
+            return kvcm::ClientWrapper::FinishWriteResult::UNKNOWN;
+        };
+        ASSERT_TRUE(s.submit(s.request(true)));
+        ASSERT_NO_FATAL_FAILURE(s.expectSettled(/*retained=*/true, /*source_unknown=*/false));
+        EXPECT_EQ(s.saves.load(), 2);
+        EXPECT_EQ(finishes.load(), 1);
+        EXPECT_EQ(s.closes.load(), 0);
+    });
+}
+
 TEST_F(KVCMSubmissionBoundaryTest, ProjectedWireSizeUsesRegisteredContractAndStillRejectsShortPayload) {
     autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
     test::withDecodePublicationStartup([&] {
@@ -1222,6 +1326,2147 @@ TEST_F(KVCMSubmissionBoundaryTest, NativeTaskBudgetKeepsBoundsAcrossCopiesConcur
     EXPECT_FALSE(huge->tryAcquire(2)); // Overflow, not the job-count limit.
     almost_full.reset();
     EXPECT_EQ(huge->snapshot().bytes, 0u);
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeWriteMetadataAnomaliesAreBufferSafeWithoutAssertAbort) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        enum class Anomaly {
+            OFFSET_OUT_OF_RANGE,
+            LOCATION_COUNT_MISMATCH,
+            UNKNOWN_SPEC,
+            EMPTY_ROW,
+            MISSING_PEER,
+            DUPLICATE_SPEC,
+            NON_PACE_URI,
+            SHORT_PAYLOAD_LAYOUT,
+        };
+        for (const auto anomaly : {
+                 Anomaly::OFFSET_OUT_OF_RANGE,
+                 Anomaly::LOCATION_COUNT_MISMATCH,
+                 Anomaly::UNKNOWN_SPEC,
+                 Anomaly::EMPTY_ROW,
+                 Anomaly::MISSING_PEER,
+                 Anomaly::DUPLICATE_SPEC,
+                 Anomaly::NON_PACE_URI,
+                 Anomaly::SHORT_PAYLOAD_LAYOUT,
+             }) {
+            SCOPED_TRACE(static_cast<int>(anomaly));
+            Fixture s(true);
+            if (anomaly == Anomaly::SHORT_PAYLOAD_LAYOUT) {
+                auto original = s.backend->impl_->file_resolver_;
+                s.backend->impl_->file_resolver_ = [original = std::move(original)](
+                                                       int layer, const std::string& tag, int block) {
+                    auto parts = original(layer, tag, block);
+                    if (!parts.empty() && parts.front().size_bytes > 1) {
+                        --parts.front().size_bytes;
+                    }
+                    return parts;
+                };
+            }
+            if (anomaly == Anomaly::MISSING_PEER || anomaly == Anomaly::DUPLICATE_SPEC) {
+                ASSERT_GE(s.backend->impl_->group_policy_->spec_info_map().size(), 2u);
+            }
+            EXPECT_CALL(*s.client, getWriteLocation(_, _, _, _, _, 300, _))
+                .WillOnce(Invoke([&](const auto&, const auto&, const auto&, const auto&, const auto&, auto, auto) {
+                    ++s.starts;
+                    kv_cache_manager::WriteLocation location;
+                    location.write_session_id = "anomaly-session";
+                    location.block_mask       = anomaly == Anomaly::OFFSET_OUT_OF_RANGE
+                                                    ? kv_cache_manager::BlockMask{kv_cache_manager::BlockMaskOffset{5}}
+                                                    : kv_cache_manager::BlockMask{kv_cache_manager::BlockMaskOffset{0}};
+                    const auto& specs = s.backend->impl_->group_policy_->spec_info_map();
+                    if (anomaly == Anomaly::LOCATION_COUNT_MISMATCH) {
+                        kv_cache_manager::Location row;
+                        for (const auto& item : specs) {
+                            row.push_back({item.first, "pace://anomaly:" + std::to_string(item.second.tp_rank)});
+                        }
+                        location.locations.push_back(row);
+                        location.locations.push_back(row);
+                    } else if (anomaly != Anomaly::OFFSET_OUT_OF_RANGE) {
+                        kv_cache_manager::Location row;
+                        if (anomaly == Anomaly::UNKNOWN_SPEC) {
+                            row.push_back({"unknown_spec_name", "pace://anomaly:0"});
+                        } else if (anomaly == Anomaly::MISSING_PEER) {
+                            const auto& first = *specs.begin();
+                            row.push_back({first.first, "pace://anomaly:" + std::to_string(first.second.tp_rank)});
+                        } else if (anomaly == Anomaly::DUPLICATE_SPEC) {
+                            const auto& first = *specs.begin();
+                            row.push_back({first.first, "pace://anomaly:0"});
+                            row.push_back({first.first, "pace://anomaly:1"});
+                        } else if (anomaly != Anomaly::EMPTY_ROW) {
+                            for (const auto& item : specs) {
+                                const std::string uri =
+                                    anomaly == Anomaly::NON_PACE_URI
+                                        ? "file:///not-pace-" + std::to_string(item.second.tp_rank)
+                                        : "pace://anomaly:" + std::to_string(item.second.tp_rank);
+                                row.push_back({item.first, uri});
+                            }
+                        }
+                        location.locations.push_back(std::move(row));
+                    }
+                    return std::make_pair(true, std::move(location));
+                }));
+            ASSERT_TRUE(s.submit(s.request(true)));
+            ASSERT_NO_FATAL_FAILURE(s.expectSettled(/*retained=*/false, /*source_unknown=*/false));
+            EXPECT_EQ(s.saves.load(), 0);
+            EXPECT_EQ(s.closes.load(), 1);
+        }
+
+        // Verify sharded FULL requests with missing, empty, or oversized peer rows are rejected before SDK saves.
+        enum class ShardedPeerAnomaly {
+            MISSING_SIDECAR,
+            EMPTY_ROW,
+            OVERSIZED_ROW,
+            LEAD_BLOCK_MISMATCH,
+            DUPLICATE_PEER_BLOCK,
+        };
+        for (const auto peer_anomaly : {
+                 ShardedPeerAnomaly::MISSING_SIDECAR,
+                 ShardedPeerAnomaly::EMPTY_ROW,
+                 ShardedPeerAnomaly::OVERSIZED_ROW,
+                 ShardedPeerAnomaly::LEAD_BLOCK_MISMATCH,
+                 ShardedPeerAnomaly::DUPLICATE_PEER_BLOCK,
+             }) {
+            SCOPED_TRACE(static_cast<int>(peer_anomaly));
+            BackendEnvironment env;
+            env.cache_config = test::makeSimpleMhaCacheConfig(
+                /*layer_num=*/1, /*block_num=*/16, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+                /*local_head_num_kv=*/1, /*size_per_head=*/2);
+            initializeEnvironmentPools(env, "sharded_anom", 16);
+            ASSERT_EQ(env.device_pool->totalBlocksNum(), 16u);
+            auto b0 = env.device_pool->malloc();
+            auto b1 = env.device_pool->malloc();
+            auto b2 = env.device_pool->malloc();
+            ASSERT_TRUE(b0 && b1 && b2);
+            env.device_pool->incRef(*b0);
+            env.device_pool->incRef(*b1);
+            env.device_pool->incRef(*b2);
+            block_tree_cache_detail::ScopeRollback release_blocks([&] {
+                env.device_pool->decRef(*b0);
+                env.device_pool->decRef(*b1);
+                env.device_pool->decRef(*b2);
+            });
+
+            auto client = std::make_shared<MockClientWrapper>();
+            std::atomic<int> closes{0};
+            std::atomic<bool> bad_close{false};
+            std::unique_ptr<MockQuiescentKVCMBackend> backend;
+            EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+            EXPECT_CALL(*client, shutdown()).Times(1);
+            EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).WillOnce(Invoke(
+                [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                    kv_cache_manager::WriteLocation location;
+                    location.write_session_id = "sharded-anom-session";
+                    location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                    for (size_t k = 0; k < keys.size(); ++k) {
+                        kv_cache_manager::Location row;
+                        for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                            row.push_back({spec_name, "pace://sharded:" + std::to_string(spec.tp_rank)});
+                        }
+                        location.locations.push_back(std::move(row));
+                    }
+                    return std::make_pair(true, std::move(location));
+                }));
+            EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(0);
+            EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+                [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                    ++closes;
+                    const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                    bad_close = !locations.empty() || !offset || *offset != 0;
+                    return true;
+                }));
+
+            KVCacheConfig config;
+            config.kvcm_server_address          = "unused-test-address";
+            config.kvcm_instance_id_salt        = "sharded-anom";
+            config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+            config.kvcm_asyncwrapper_thread_num = 1;
+            config.kvcm_asyncwrapper_queue_size = 8;
+            auto parallel                               = singleRankConfig();
+            parallel.role_type                          = RoleType::DECODE;
+            parallel.tp_size                            = 1;
+            parallel.prefill_cp_config.prefill_cp_size  = 2;
+            parallel.prefill_cp_config.kv_cache_sharded = true;
+            RuntimeConfig runtime;
+            runtime.model_name = "sharded_anom";
+            backend = std::make_unique<MockQuiescentKVCMBackend>(
+                env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+            ASSERT_TRUE(initSingleRank(*backend, env));
+            ASSERT_LE(3.0 / static_cast<double>(env.device_pool->totalBlocksNum()),
+                      backend->impl_->pool_frozen_abort_lower_ratios_.at("default"));
+            block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+                backend->proveMockQuiescence();
+                backend->shutdown();
+            });
+
+            StorageRequest req;
+            req.request_id        = 501;
+            req.decode_completion = true;
+            req.keys              = std::make_shared<CacheKeysType>(CacheKeysType{501});
+            req.handles           = {{StorageBlockHandle{"default", *b0}}};
+            if (peer_anomaly == ShardedPeerAnomaly::EMPTY_ROW) {
+                req.decode_peer_blocks = std::make_shared<DecodePeerBlocks>(DecodePeerBlocks{{"default", {{}}}});
+            } else if (peer_anomaly == ShardedPeerAnomaly::OVERSIZED_ROW) {
+                req.decode_peer_blocks =
+                    std::make_shared<DecodePeerBlocks>(DecodePeerBlocks{{"default", {{*b0, *b1, *b2}}}});
+            } else if (peer_anomaly == ShardedPeerAnomaly::LEAD_BLOCK_MISMATCH) {
+                req.decode_peer_blocks =
+                    std::make_shared<DecodePeerBlocks>(DecodePeerBlocks{{"default", {{*b1, *b2}}}});
+            } else if (peer_anomaly == ShardedPeerAnomaly::DUPLICATE_PEER_BLOCK) {
+                req.decode_peer_blocks =
+                    std::make_shared<DecodePeerBlocks>(DecodePeerBlocks{{"default", {{*b0, *b0}}}});
+            }
+            req.transfer_task.emplace(std::vector<TransferDescriptor>{}, kOperationTimeout, req.request_id);
+            ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+            {
+                std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+                ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                    lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+            }
+            EXPECT_EQ(closes.load(), 1);
+            EXPECT_FALSE(bad_close.load());
+            EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+            EXPECT_EQ(env.device_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+        }
+
+        // Verify replicated CP2 requests with mismatched peer block rows (e.g., [b0, b1] for handle b0)
+        // are rejected safely before headroom reservation or any SDK save, avoiding mixed KV commits.
+        {
+            BackendEnvironment env;
+            env.cache_config = test::makeSimpleMhaCacheConfig(
+                /*layer_num=*/1, /*block_num=*/8, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+                /*local_head_num_kv=*/1, /*size_per_head=*/2);
+            initializeEnvironmentPools(env, "replicated_peer_mismatch", 8);
+            auto b0 = env.device_pool->malloc();
+            auto b1 = env.device_pool->malloc();
+            ASSERT_TRUE(b0 && b1);
+            env.device_pool->incRef(*b0);
+            env.device_pool->incRef(*b1);
+            block_tree_cache_detail::ScopeRollback release_blocks([&] {
+                env.device_pool->decRef(*b0);
+                env.device_pool->decRef(*b1);
+            });
+
+            auto client = std::make_shared<MockClientWrapper>();
+            std::atomic<int> closes{0};
+            std::atomic<bool> bad_close{false};
+            std::unique_ptr<MockQuiescentKVCMBackend> backend;
+            EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+            EXPECT_CALL(*client, shutdown()).Times(1);
+            EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).WillOnce(Invoke(
+                [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                    kv_cache_manager::WriteLocation location;
+                    location.write_session_id = "replicated-anom-session";
+                    location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                    for (size_t k = 0; k < keys.size(); ++k) {
+                        kv_cache_manager::Location row;
+                        for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                            row.push_back({spec_name, "pace://repl:" + std::to_string(spec.tp_rank)});
+                        }
+                        location.locations.push_back(std::move(row));
+                    }
+                    return std::make_pair(true, std::move(location));
+                }));
+            EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(0);
+            EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+                [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                    ++closes;
+                    const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                    bad_close = !locations.empty() || !offset || *offset != 0;
+                    return true;
+                }));
+
+            KVCacheConfig config;
+            config.kvcm_server_address          = "unused-test-address";
+            config.kvcm_instance_id_salt        = "replicated-anom";
+            config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+            config.kvcm_asyncwrapper_thread_num = 1;
+            config.kvcm_asyncwrapper_queue_size = 8;
+            auto parallel                               = singleRankConfig();
+            parallel.role_type                          = RoleType::DECODE;
+            parallel.tp_size                            = 1;
+            parallel.prefill_cp_config.prefill_cp_size  = 2;
+            parallel.prefill_cp_config.kv_cache_sharded = false;
+            RuntimeConfig runtime;
+            runtime.model_name = "replicated_anom";
+            backend = std::make_unique<MockQuiescentKVCMBackend>(
+                env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+            ASSERT_TRUE(initSingleRank(*backend, env));
+            block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+                backend->proveMockQuiescence();
+                backend->shutdown();
+            });
+
+            StorageRequest req;
+            req.request_id         = 502;
+            req.decode_completion  = true;
+            req.keys               = std::make_shared<CacheKeysType>(CacheKeysType{502});
+            req.handles            = {{StorageBlockHandle{"default", *b0}}};
+            req.decode_peer_blocks = std::make_shared<DecodePeerBlocks>(DecodePeerBlocks{{"default", {{*b0, *b1}}}});
+            req.transfer_task.emplace(std::vector<TransferDescriptor>{}, kOperationTimeout, req.request_id);
+            ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+            {
+                std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+                ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                    lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+            }
+            EXPECT_EQ(closes.load(), 1);
+            EXPECT_FALSE(bad_close.load());
+            EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+            EXPECT_EQ(env.device_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+            {
+                std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+                EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+            }
+        }
+
+        // Verify production completion settlement closes with a zero mask and drops all pins when
+        // publishWrite sees a peer response whose actual_uris cardinality does not match the request.
+        {
+            Fixture s(true);
+            block_tree_cache_detail::ScopeRollback clear_hook([&] {
+                std::lock_guard<std::mutex> lock(boundary_collect_mutex);
+                boundary_on_collect_responses = nullptr;
+            });
+            {
+                std::lock_guard<std::mutex> lock(boundary_collect_mutex);
+                boundary_on_collect_responses = [](std::vector<FunctionResponsePB>& responses) {
+                    if (!responses.empty()) {
+                        auto* remote = responses[0].mutable_remote_response();
+                        remote->clear_actual_uris();
+                        remote->add_actual_uris("pace://extra:0");
+                        remote->add_actual_uris("pace://extra:1");
+                    }
+                };
+            }
+            ASSERT_TRUE(s.submit(s.request(true)));
+            ASSERT_NO_FATAL_FAILURE(s.expectSettled(/*retained=*/false, /*source_unknown=*/false));
+            EXPECT_EQ(s.saves.load(), 2);
+            EXPECT_EQ(s.closes.load(), 1);
+            EXPECT_FALSE(s.bad_close.load());
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeWriteQuarantineTripsCircuitBreakerBeforeAbortRatio) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", "0.20");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config = test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+            /*local_head_num_kv=*/1, /*size_per_head=*/2);
+        initializeEnvironmentPools(env, "decode_circuit_breaker", 20);
+        ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+        const auto b0 = env.device_pool->malloc();
+        const auto b1 = env.device_pool->malloc();
+        ASSERT_TRUE(b0 && b1);
+        env.device_pool->incRef(*b0);
+        env.device_pool->incRef(*b1);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] {
+            env.device_pool->decRef(*b0);
+            env.device_pool->decRef(*b1);
+        });
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::atomic<int> starts{0};
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "cb-session";
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        row.push_back({spec_name, "pace://cb:" + std::to_string(k) + ":" + std::to_string(spec.tp_rank)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).WillOnce(Invoke(
+            [](const auto&, const auto&, const auto&, const auto&) {
+                return std::make_pair(false, kv_cache_manager::UriStrVec{});
+            }));
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).Times(0);
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "decode-circuit-breaker";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 1;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "cb_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+
+        BatchKVCacheResource resource;
+        resource.resetBatchSize(1);
+        resource.initGroups(env.cache_config.topologyPtr());
+        resource.setBatchBlocks(0, "default", {*b0, *b1});
+        resource.setBatchCacheKeys(0, {101, 102});
+        auto req = backend->impl_->planCompletedDecode(resource, 16);
+        ASSERT_FALSE(req.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_EQ(starts.load(), 1);
+        EXPECT_TRUE(env.device_pool->isFrozen(*b0));
+        EXPECT_TRUE(env.device_pool->isFrozen(*b1));
+        EXPECT_TRUE(backend->impl_->decodePublicationCircuitBroken());
+        EXPECT_FALSE(backend->canStartDecodePublication(resource));
+        EXPECT_EQ(backend->reserveDecodePublication(64), nullptr);
+        EXPECT_TRUE(backend->impl_->planCompletedDecode(resource, 16).empty());
+        EXPECT_TRUE(backend->captureCompletedDecodeForTest(resource, 16, true));
+        EXPECT_EQ(starts.load(), 1);
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeWriteRejectsOversizedBeforeHeadroomAbort) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        for (const bool test_per_pool : {false, true}) {
+            SCOPED_TRACE(test_per_pool);
+            autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", test_per_pool ? "0" : "0.20");
+            BackendEnvironment env;
+            env.cache_config = test::makeSimpleMhaCacheConfig(
+                /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+                /*local_head_num_kv=*/1, /*size_per_head=*/2);
+            initializeEnvironmentPools(env, "decode_oversized", 20);
+            ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+            // 20% aggregate limit rejects 5 blocks; 30% pool lower bound rejects 7 blocks.
+            const size_t n_blocks = test_per_pool ? 7 : 5;
+            auto blocks = env.device_pool->malloc(n_blocks);
+            ASSERT_TRUE(blocks);
+            env.device_pool->incRef(*blocks);
+            block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+            auto client = std::make_shared<MockClientWrapper>();
+            std::atomic<int> closes{0};
+            std::unique_ptr<MockQuiescentKVCMBackend> backend;
+            EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+            EXPECT_CALL(*client, shutdown()).Times(1);
+            EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).WillOnce(Invoke(
+                [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                    kv_cache_manager::WriteLocation location;
+                    location.write_session_id = "oversized-session";
+                    location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                    for (size_t k = 0; k < keys.size(); ++k) {
+                        kv_cache_manager::Location row;
+                        for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                            row.push_back({spec_name, "pace://over:" + std::to_string(k) + ":" + std::to_string(spec.tp_rank)});
+                        }
+                        location.locations.push_back(std::move(row));
+                    }
+                    return std::make_pair(true, std::move(location));
+                }));
+            EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(0);
+            EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+                [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                    ++closes;
+                    const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                    EXPECT_TRUE(locations.empty());
+                    EXPECT_TRUE(offset && *offset == 0);
+                    return true;
+                }));
+
+            KVCacheConfig config;
+            config.kvcm_server_address          = "unused-test-address";
+            config.kvcm_instance_id_salt        = test_per_pool ? "oversized-pool" : "oversized-agg";
+            config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+            config.kvcm_asyncwrapper_thread_num = 1;
+            config.kvcm_asyncwrapper_queue_size = 8;
+            auto parallel                               = singleRankConfig();
+            parallel.role_type                          = RoleType::DECODE;
+            parallel.tp_size                            = 1;
+            parallel.prefill_cp_config.prefill_cp_size  = 1;
+            parallel.prefill_cp_config.kv_cache_sharded = false;
+            RuntimeConfig runtime;
+            runtime.model_name = "oversized_test";
+            backend = std::make_unique<MockQuiescentKVCMBackend>(
+                env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+            ASSERT_TRUE(initSingleRank(*backend, env));
+            block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+                backend->proveMockQuiescence();
+                backend->shutdown();
+            });
+
+            BatchKVCacheResource resource;
+            resource.resetBatchSize(1);
+            resource.initGroups(env.cache_config.topologyPtr());
+            resource.setBatchBlocks(0, "default", *blocks);
+            CacheKeysType keys;
+            for (size_t i = 0; i < n_blocks; ++i) keys.push_back(200 + i);
+            resource.setBatchCacheKeys(0, keys);
+            auto req = backend->impl_->planCompletedDecode(resource, n_blocks * 8);
+            ASSERT_FALSE(req.empty());
+            ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+            {
+                std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+                ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                    lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+            }
+            EXPECT_EQ(closes.load(), 1);
+            EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+            EXPECT_EQ(env.device_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeWriteRejectsOverlappingBeyondHeadroomBeforeAbort) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", "0.20");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config = test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+            /*local_head_num_kv=*/1, /*size_per_head=*/2);
+        initializeEnvironmentPools(env, "decode_overlap", 20);
+        ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+        auto blocks = env.device_pool->malloc(5);
+        ASSERT_TRUE(blocks);
+        env.device_pool->incRef(*blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        std::promise<void> entered_a, release_a, closed_b;
+        auto a_in_sdk = entered_a.get_future();
+        auto a_go     = release_a.get_future().share();
+        auto b_closed = closed_b.get_future();
+        std::atomic<int> starts{0}, saves{0}, closes{0};
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).Times(2).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                const int idx = ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "overlap-session-" + std::to_string(idx);
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        row.push_back({spec_name, "pace://ov:" + std::to_string(idx) + ":" + std::to_string(k)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(1).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto&) {
+                ++saves;
+                entered_a.set_value();
+                EXPECT_EQ(a_go.wait_for(kSettlementWait), std::future_status::ready);
+                return std::make_pair(false, kv_cache_manager::UriStrVec{});
+            }));
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).Times(1).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto& session, const auto& mask, const auto& locations) {
+                ++closes;
+                EXPECT_EQ(session, "overlap-session-2");
+                const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                EXPECT_TRUE(locations.empty());
+                EXPECT_TRUE(offset && *offset == 0);
+                closed_b.set_value();
+                return true;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "decode-overlap";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 1;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "overlap_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+
+        auto make_req = [&](size_t start_idx, size_t count) {
+            BatchKVCacheResource resource;
+            resource.resetBatchSize(1);
+            resource.initGroups(env.cache_config.topologyPtr());
+            BlockIndicesType sub(blocks->begin() + start_idx, blocks->begin() + start_idx + count);
+            resource.setBatchBlocks(0, "default", sub);
+            CacheKeysType keys;
+            for (size_t i = 0; i < count; ++i) keys.push_back(300 + start_idx + i);
+            resource.setBatchCacheKeys(0, keys);
+            return backend->impl_->planCompletedDecode(resource, count * 8);
+        };
+        auto req_a = make_req(0, 3);
+        auto req_b = make_req(3, 2);
+        ASSERT_FALSE(req_a.empty());
+        ASSERT_FALSE(req_b.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_a))));
+        ASSERT_EQ(a_in_sdk.wait_for(kSetupWait), std::future_status::ready);
+
+        // Write A holds 3/20 reserved headroom; Write B (2/20 -> total 5/20 > 20%) must fail safely before SDK save.
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_b))));
+        ASSERT_EQ(b_closed.wait_for(kSetupWait), std::future_status::ready);
+        release_a.set_value();
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_EQ(starts.load(), 2);
+        EXPECT_EQ(saves.load(), 1);
+        EXPECT_EQ(closes.load(), 1);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 3u);
+        EXPECT_TRUE(backend->impl_->decodePublicationCircuitBroken());
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeTp1WithBroadcastManagerUsesLocalPayloadPool) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        auto broadcast = std::make_shared<BoundaryBroadcastManager>(std::vector<std::string>{"127.0.0.1:1"});
+        Fixture s(/*decode=*/true, broadcast);
+        ASSERT_TRUE(s.backend->initialized_);
+        EXPECT_NE(s.backend->impl_->local_payload_pool_, nullptr);
+        EXPECT_CALL(*s.client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto& mask, const auto&) {
+                ++s.closes;
+                const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                EXPECT_TRUE(offset && *offset == 1u);
+                return true;
+            }));
+        ASSERT_TRUE(s.submit(s.request(true)));
+        {
+            std::unique_lock<std::mutex> lock(s.backend->lifecycle_mutex_);
+            ASSERT_TRUE(s.backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return s.backend->in_flight_ == 0; }));
+        }
+        EXPECT_EQ(s.saves.load(), 2);
+        EXPECT_EQ(s.closes.load(), 1);
+        EXPECT_FALSE(s.env.device_pool->isFrozen(s.env.block_id));
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeBreakerAppliesSmallPoolExemptionPerPool) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config.dtype              = DataType::TYPE_FP16;
+        env.cache_config.layer_num          = 2;
+        env.cache_config.seq_size_per_block = 8;
+        const auto policy                   = defaultCacheGroupPolicy(CacheGroupType::FULL);
+        env.cache_config.fromGroupedSpecs(
+            {test::makeMhaSpec("small", 8, DataType::TYPE_FP16, 1, 2),
+             test::makeMhaSpec("large", 8, DataType::TYPE_FP16, 1, 2)},
+            {{0}, {1}},
+            {CacheGroupType::FULL, CacheGroupType::FULL},
+            {"small", "large"},
+            {policy, policy});
+        env.cache_config.finalizeBlockNums(32, RuntimeConfig{});
+        auto small_pool = block_tree_cache_test::makeDevicePool(
+            {{env.cache_config.topology().group("small").kvBlockStrideBytes(),
+              env.cache_config.topology().group("small").kvScaleStrideBytes()}},
+            8,
+            "mixed_small");
+        auto large_pool = block_tree_cache_test::makeDevicePool(
+            {{env.cache_config.topology().group("large").kvBlockStrideBytes(),
+              env.cache_config.topology().group("large").kvScaleStrideBytes()}},
+            32,
+            "mixed_large");
+        env.device_pool = small_pool;
+        env.pools_by_tag.emplace("small", small_pool);
+        env.pools_by_tag.emplace("large", large_pool);
+
+        auto s0 = small_pool->malloc().value();
+        auto s1 = small_pool->malloc().value();
+        auto l0 = large_pool->malloc().value();
+        small_pool->incRef(s0);
+        small_pool->incRef(s1);
+        large_pool->incRef(l0);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] {
+            small_pool->decRef(s0);
+            small_pool->decRef(s1);
+            large_pool->decRef(l0);
+        });
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        std::atomic<int> starts{0};
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).Times(2).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "mixed-pool-" + std::to_string(starts.load());
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                const auto& specs         = backend->impl_->group_policy_->spec_info_map();
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : specs) {
+                        if (spec.tag == "small") {
+                            row.push_back({spec_name, "pace://mixed:" + std::to_string(k)});
+                        }
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(2).WillRepeatedly(Invoke(
+            [](const auto&, const auto&, const auto&, const auto&) {
+                return std::make_pair(false, kv_cache_manager::UriStrVec{});
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "decode-mixed-breaker";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 1;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "mixed_cb_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+
+        auto submit_small = [&](BlockIdxType blk, CacheKeysType::value_type key) {
+            StorageRequest req;
+            req.request_id        = key;
+            req.decode_completion = true;
+            req.keys              = std::make_shared<CacheKeysType>(CacheKeysType{key});
+            req.handles           = {{StorageBlockHandle{"small", blk}}};
+            req.transfer_task.emplace(std::vector<TransferDescriptor>{}, kOperationTimeout, req.request_id);
+            ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        };
+
+        // First freeze 1/8 on small pool (12.5%) while 32-block large pool is healthy: must NOT trip on 1st task.
+        submit_small(s0, 401);
+        EXPECT_TRUE(small_pool->isFrozen(s0));
+        EXPECT_FALSE(backend->impl_->decodePublicationCircuitBroken());
+
+        // Second quarantined write brings write_quarantine_tasks to 2 -> trips breaker cleanly.
+        submit_small(s1, 402);
+        EXPECT_TRUE(small_pool->isFrozen(s1));
+        EXPECT_TRUE(backend->impl_->decodePublicationCircuitBroken());
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeOversizedWriteRejectionSurvivesCompleteTimerThrowWithoutFreeze) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", "0.20");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config = test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+            /*local_head_num_kv=*/1, /*size_per_head=*/2);
+        initializeEnvironmentPools(env, "decode_oversized_timer_throw", 20);
+        ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+        auto blocks = env.device_pool->malloc(5);
+        ASSERT_TRUE(blocks);
+        env.device_pool->incRef(*blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::atomic<int> closes{0};
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "oversized-timer-session";
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        row.push_back({spec_name, "pace://timer:" + std::to_string(k) + ":" + std::to_string(spec.tp_rank)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(0);
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                ++closes;
+                const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                EXPECT_TRUE(locations.empty());
+                EXPECT_TRUE(offset && *offset == 0);
+                return true;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "oversized-timer-throw";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 1;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "oversized_timer_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+
+        storage_backend_detail::setCompleteTimerSetupHookForTest([] {
+            throw std::runtime_error("injected write_complete timer failure");
+        });
+        block_tree_cache_detail::ScopeRollback reset_hook([] {
+            storage_backend_detail::setCompleteTimerSetupHookForTest(nullptr);
+        });
+
+        BatchKVCacheResource resource;
+        resource.resetBatchSize(1);
+        resource.initGroups(env.cache_config.topologyPtr());
+        resource.setBatchBlocks(0, "default", *blocks);
+        CacheKeysType keys;
+        for (size_t i = 0; i < 5; ++i) keys.push_back(500 + i);
+        resource.setBatchCacheKeys(0, keys);
+        auto req = backend->impl_->planCompletedDecode(resource, 5 * 8);
+        ASSERT_FALSE(req.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_EQ(closes.load(), 1);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeWriteReleasesHeadroomBeforeRetirementWithRetainedCallbackCopy) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", "0.20");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        struct RetainingWriteBackend final: public MockQuiescentKVCMBackend {
+            using MockQuiescentKVCMBackend::MockQuiescentKVCMBackend;
+            std::mutex               retained_mutex;
+            std::vector<WriteResult> retained_results;
+
+        protected:
+            bool startWriteImpl(const StorageRequest& request,
+                                WriteCompletion       done,
+                                WritePinFilter        retain_pins) override {
+                WriteCompletion wrapped = [this, done = std::move(done)](WriteResult result) mutable {
+                    {
+                        std::lock_guard<std::mutex> lock(retained_mutex);
+                        retained_results.push_back(result);
+                    }
+                    done(std::move(result));
+                };
+                return MockQuiescentKVCMBackend::startWriteImpl(request, std::move(wrapped), std::move(retain_pins));
+            }
+        };
+
+        BackendEnvironment env;
+        env.cache_config = test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+            /*local_head_num_kv=*/1, /*size_per_head=*/2);
+        initializeEnvironmentPools(env, "decode_retained_copy", 20);
+        ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+        auto blocks = env.device_pool->malloc(7);
+        ASSERT_TRUE(blocks);
+        env.device_pool->incRef(*blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::atomic<int> starts{0}, saves{0}, finishes{0};
+        std::unique_ptr<RetainingWriteBackend> backend;
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).Times(3).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                const int idx = ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "retained-session-" + std::to_string(idx);
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        row.push_back({spec_name, "pace://ret:" + std::to_string(idx) + ":" + std::to_string(k)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(3).WillRepeatedly(Invoke(
+            [&](const auto&, const auto& uris, const auto&, const auto&) {
+                const int call = ++saves;
+                // Call 3 (1-block write) fails without buffer-safe proof to test quarantined settlement.
+                if (call == 3) {
+                    return std::make_pair(false, kv_cache_manager::UriStrVec{});
+                }
+                return std::make_pair(true, uris);
+            }));
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).Times(2).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto&, const auto&) {
+                // Call 1 (3-block write) returns false -> StorageOperationBufferSafeFailure.
+                // Call 2 (3-block write) succeeds cleanly only if Call 1's headroom was released.
+                return ++finishes != 1;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "decode-retained-copy";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 1;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "retained_copy_test";
+        backend = std::make_unique<RetainingWriteBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            {
+                std::lock_guard<std::mutex> lock(backend->retained_mutex);
+                backend->retained_results.clear();
+            }
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+
+        auto submit_range = [&](size_t start_idx, size_t count) {
+            BatchKVCacheResource resource;
+            resource.resetBatchSize(1);
+            resource.initGroups(env.cache_config.topologyPtr());
+            BlockIndicesType sub(blocks->begin() + start_idx, blocks->begin() + start_idx + count);
+            resource.setBatchBlocks(0, "default", sub);
+            CacheKeysType keys;
+            for (size_t i = 0; i < count; ++i) keys.push_back(600 + start_idx + i);
+            resource.setBatchCacheKeys(0, keys);
+            auto req = backend->impl_->planCompletedDecode(resource, count * 8);
+            ASSERT_FALSE(req.empty());
+            ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        };
+
+        // 1) Buffer-safe failure while WriteResult copy stays retained past task retirement.
+        submit_range(0, 3);
+        {
+            std::lock_guard<std::mutex> lock(backend->retained_mutex);
+            ASSERT_EQ(backend->retained_results.size(), 1u);
+        }
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+            for (const auto& [tag, count] : backend->impl_->headroom_state_->reserved_by_tag) {
+                (void)tag;
+                EXPECT_EQ(count, 0u);
+            }
+        }
+
+        // 2) A second 3-block write still fits the 4-block headroom budget while copy #1 is retained.
+        submit_range(3, 3);
+        {
+            std::lock_guard<std::mutex> lock(backend->retained_mutex);
+            ASSERT_EQ(backend->retained_results.size(), 2u);
+        }
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+        }
+
+        // 3) Quarantined failure while WriteResult copy stays retained still releases headroom after freeze.
+        submit_range(6, 1);
+        {
+            std::lock_guard<std::mutex> lock(backend->retained_mutex);
+            ASSERT_EQ(backend->retained_results.size(), 3u);
+        }
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 1u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+            for (const auto& [tag, count] : backend->impl_->headroom_state_->reserved_by_tag) {
+                (void)tag;
+                EXPECT_EQ(count, 0u);
+            }
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, ResolvePoolFrozenAbortLowerRatioReadsPoolConfigDirectlyIgnoringPoolName) {
+    auto config                             = std::make_shared<DeviceBlockPoolConfig>();
+    config->pool_type                       = BlockPoolType::DEVICE;
+    config->pool_name                       = "spoof, configured_frozen_abort_lower_ratio=0";
+    config->physical_block_count            = 8;
+    config->frozen_block_abort_lower_ratio  = 0.25;
+    config->frozen_block_abort_upper_ratio  = 0.4;
+    MemoryLayoutConfig layout;
+    layout.block_num                        = 8;
+    layout.layer_num                        = 1;
+    layout.kv_block_stride_bytes            = 16;
+    layout.kv_block_pool_size_bytes         = 128;
+    config->memory_layouts.push_back(layout);
+
+    auto pool = std::make_shared<DeviceBlockPool>(config);
+    EXPECT_DOUBLE_EQ(KVCMStorageBackend::Impl::resolvePoolFrozenAbortLowerRatio(pool, 0.3), 0.25);
+
+    auto zero_config                            = std::make_shared<DeviceBlockPoolConfig>(*config);
+    zero_config->frozen_block_abort_lower_ratio = 0.0;
+    zero_config->frozen_block_abort_upper_ratio = 0.0;
+    auto zero_pool                              = std::make_shared<DeviceBlockPool>(zero_config);
+    EXPECT_DOUBLE_EQ(KVCMStorageBackend::Impl::resolvePoolFrozenAbortLowerRatio(zero_pool, 0.3), 0.0);
+
+    EXPECT_DOUBLE_EQ(KVCMStorageBackend::Impl::resolvePoolFrozenAbortLowerRatio(nullptr, 0.3), 0.3);
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, OnPayloadDonePropagatesInlineCallbackThrowWithoutSwallowing) {
+    using PayloadResult = KVCMStorageBackend::Impl::PayloadResult;
+    using Context = PayloadResult::WorkerRpcContext;
+    std::vector<std::shared_ptr<Context>> contexts{std::make_shared<Context>()};
+    auto result = std::make_shared<PayloadResult>(contexts, std::nullopt, "inline_throw_test");
+    result->finishLocalRank(0);
+
+    int calls = 0;
+    EXPECT_THROW(
+        KVCMStorageBackend::Impl::onPayloadDone(result, [&] {
+            ++calls;
+            throw std::runtime_error("inline callback throw");
+        }),
+        std::runtime_error);
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeWriteSharesPageHeadroomAcrossOverlappingWrites) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", "0.20");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config = test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+            /*local_head_num_kv=*/1, /*size_per_head=*/2);
+        initializeEnvironmentPools(env, "decode_shared_headroom", 20);
+        ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+        auto blocks = env.device_pool->malloc(4);
+        ASSERT_TRUE(blocks);
+        env.device_pool->incRef(*blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        std::promise<void> entered_a, release_a, entered_b, release_b;
+        auto a_in_sdk = entered_a.get_future();
+        auto a_go     = release_a.get_future().share();
+        auto b_in_sdk = entered_b.get_future();
+        auto b_go     = release_b.get_future().share();
+        std::atomic<bool> a_released{false}, b_released{false};
+        std::atomic<bool> a_gate_ready{false}, b_gate_ready{false};
+        auto unblock_a = [&] {
+            if (!a_released.exchange(true)) {
+                release_a.set_value();
+            }
+        };
+        auto unblock_b = [&] {
+            if (!b_released.exchange(true)) {
+                release_b.set_value();
+            }
+        };
+        std::atomic<int> starts{0}, saves{0}, finishes{0};
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).Times(2).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                const int idx = ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "shared-headroom-session-" + std::to_string(idx);
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        row.push_back({spec_name, "pace://shared:" + std::to_string(idx) + ":" + std::to_string(k)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(2).WillRepeatedly(Invoke(
+            [&](const auto&, const auto& uris, const auto&, const auto&) {
+                const int call = ++saves;
+                if (call == 1) {
+                    entered_a.set_value();
+                    a_gate_ready.store(a_go.wait_for(kSettlementWait) == std::future_status::ready);
+                } else if (call == 2) {
+                    entered_b.set_value();
+                    b_gate_ready.store(b_go.wait_for(kSettlementWait) == std::future_status::ready);
+                }
+                return std::make_pair(true, uris);
+            }));
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).Times(2).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto&, const auto&) {
+                ++finishes;
+                return true;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "decode-shared-headroom";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 2;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "shared_headroom_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+        block_tree_cache_detail::ScopeRollback release_gates([&] {
+            unblock_b();
+            unblock_a();
+        });
+
+        auto make_req = [&](BlockIndicesType sub, CacheKeysType::value_type key_base) {
+            BatchKVCacheResource resource;
+            resource.resetBatchSize(1);
+            resource.initGroups(env.cache_config.topologyPtr());
+            resource.setBatchBlocks(0, "default", sub);
+            CacheKeysType keys;
+            for (size_t i = 0; i < sub.size(); ++i) keys.push_back(key_base + i);
+            resource.setBatchCacheKeys(0, keys);
+            return backend->impl_->planCompletedDecode(resource, sub.size() * 8);
+        };
+
+        // Write A reserves {b0, b1, b2} (3 blocks <= 4-block headroom).
+        auto req_a = make_req({(*blocks)[0], (*blocks)[1], (*blocks)[2]}, 700);
+        ASSERT_FALSE(req_a.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_a))));
+        ASSERT_EQ(a_in_sdk.wait_for(kSetupWait), std::future_status::ready);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 3u);
+        }
+
+        // Write B reserves {b0, b1, b3}: shares {b0, b1} so distinct union across both active
+        // SDK writes is exactly 4 blocks <= 4. Wait with both held in SDK and verify 4-page total.
+        auto req_b = make_req({(*blocks)[0], (*blocks)[1], (*blocks)[3]}, 800);
+        ASSERT_FALSE(req_b.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_b))));
+        ASSERT_EQ(b_in_sdk.wait_for(kSetupWait), std::future_status::ready);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 4u);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_by_tag.at("default"), 4u);
+        }
+
+        unblock_b();
+        unblock_a();
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_TRUE(a_gate_ready.load());
+        EXPECT_TRUE(b_gate_ready.load());
+        EXPECT_EQ(starts.load(), 2);
+        EXPECT_EQ(saves.load(), 2);
+        EXPECT_EQ(finishes.load(), 2);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+            for (const auto& [tag, count] : backend->impl_->headroom_state_->reserved_by_tag) {
+                (void)tag;
+                EXPECT_EQ(count, 0u);
+            }
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeAggregateHeadroomConservativeAcrossConcurrentFreeze) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", "0.20");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config = test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+            /*local_head_num_kv=*/1, /*size_per_head=*/2);
+        initializeEnvironmentPools(env, "decode_freeze_toctou", 20);
+        ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+        auto blocks = env.device_pool->malloc(5);
+        ASSERT_TRUE(blocks);
+        env.device_pool->incRef(*blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+        // Pre-freeze 4 of 20 blocks (exact aggregate limit = 4).
+        for (size_t i = 0; i < 4; ++i) {
+            env.device_pool->freezeBlock((*blocks)[i]);
+        }
+        ASSERT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 4u);
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::atomic<bool>   a_gate_ready{false};
+        std::promise<void>  entered_a, release_a;
+        auto a_in_sdk = entered_a.get_future();
+        auto a_go     = release_a.get_future().share();
+        std::atomic<bool> a_released{false};
+        auto unblock_a = [&] {
+            if (!a_released.exchange(true)) {
+                release_a.set_value();
+            }
+        };
+        std::mutex              b_close_mutex;
+        std::condition_variable b_close_cv;
+        int                     b_closes{0};
+        std::atomic<int>        starts{0}, saves{0}, finishes{0};
+        constexpr int           kAttempts = 5;
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).Times(1 + kAttempts).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                const int idx = ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "toctou-session-" + std::to_string(idx);
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        row.push_back({spec_name, "pace://toctou:" + std::to_string(idx) + ":" + std::to_string(k)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        // Only Write A reaches SDK save; all concurrent Write B attempts on b4 must be rejected safely.
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto& uris, const auto&, const auto&) {
+                ++saves;
+                entered_a.set_value();
+                a_gate_ready.store(a_go.wait_for(kSettlementWait) == std::future_status::ready);
+                return std::make_pair(true, uris);
+            }));
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).Times(1 + kAttempts).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                ++finishes;
+                const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                if (locations.empty() && offset && *offset == 0) {
+                    {
+                        std::lock_guard<std::mutex> lock(b_close_mutex);
+                        ++b_closes;
+                    }
+                    b_close_cv.notify_all();
+                }
+                return true;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "decode-freeze-toctou";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 2;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "freeze_toctou_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+
+        std::atomic<bool>   stop_aba{false};
+        std::atomic<size_t> aba_iterations{0};
+        std::thread         aba_thread;
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+        block_tree_cache_detail::ScopeRollback unblock_a_guard([&] {
+            unblock_a();
+        });
+        block_tree_cache_detail::ScopeRollback stop_and_join_aba([&] {
+            stop_aba.store(true);
+            if (aba_thread.joinable()) {
+                aba_thread.join();
+            }
+        });
+
+        auto make_req = [&](BlockIdxType blk, CacheKeysType::value_type key) {
+            BatchKVCacheResource resource;
+            resource.resetBatchSize(1);
+            resource.initGroups(env.cache_config.topologyPtr());
+            resource.setBatchBlocks(0, "default", BlockIndicesType{blk});
+            resource.setBatchCacheKeys(0, CacheKeysType{key});
+            return backend->impl_->planCompletedDecode(resource, 8);
+        };
+
+        // Write A reserves b0 and stays gated in SDK save.
+        auto req_a = make_req((*blocks)[0], 900);
+        ASSERT_FALSE(req_a.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_a))));
+        ASSERT_EQ(a_in_sdk.wait_for(kSetupWait), std::future_status::ready);
+
+        // Concurrently toggle b0's FROZEN reference (4 <-> 3) while submitting Write B on b4.
+        aba_thread = std::thread([&] {
+            while (!stop_aba.load(std::memory_order_relaxed)) {
+                env.device_pool->decTreeRef((*blocks)[0], BlockTreeRefType::FROZEN);
+                env.device_pool->freezeBlock((*blocks)[0]);
+                ++aba_iterations;
+            }
+        });
+        while (aba_iterations.load() == 0) {
+            std::this_thread::yield();
+        }
+
+        for (int attempt = 0; attempt < kAttempts; ++attempt) {
+            auto req_b = make_req((*blocks)[4], 950 + attempt);
+            ASSERT_FALSE(req_b.empty());
+            ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_b))));
+            std::unique_lock<std::mutex> lock(b_close_mutex);
+            ASSERT_TRUE(b_close_cv.wait_for(
+                lock, kSettlementWait, [&] { return b_closes >= attempt + 1; }));
+        }
+
+        stop_and_join_aba.run();
+        unblock_a();
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_GT(aba_iterations.load(), 0u);
+        EXPECT_TRUE(a_gate_ready.load());
+        EXPECT_EQ(starts.load(), 1 + kAttempts);
+        EXPECT_EQ(saves.load(), 1);
+        EXPECT_EQ(finishes.load(), 1 + kAttempts);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 4u);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeHeadroomSlowPathDeduplicatesAlreadyFrozenRequestPages) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", "0.20");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config = test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+            /*local_head_num_kv=*/1, /*size_per_head=*/2);
+        initializeEnvironmentPools(env, "decode_slow_path_dedup", 20);
+        ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+        auto blocks = env.device_pool->malloc(4);
+        ASSERT_TRUE(blocks);
+        env.device_pool->incRef(*blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+        // Pre-freeze 3 of 20 blocks (headroom aggregate cap is 4 blocks).
+        env.device_pool->freezeBlock((*blocks)[0]);
+        env.device_pool->freezeBlock((*blocks)[1]);
+        env.device_pool->freezeBlock((*blocks)[2]);
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::atomic<int> saves{0}, finishes{0};
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "slow-path-dedup-session";
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        row.push_back({spec_name, "pace://dedup:" + std::to_string(k)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto& uris, const auto&, const auto&) {
+                ++saves;
+                return std::make_pair(true, uris);
+            }));
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto& mask, const auto&) {
+                ++finishes;
+                const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                EXPECT_TRUE(offset && *offset == 3u);
+                return true;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "decode-slow-dedup";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 1;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "slow_dedup_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+
+        // Submit {b0, b1, b3}: conservative bound 3 + 3 = 6 > 4 triggers slow path,
+        // which deduplicates already-frozen {b0, b1} so exact total 3 + 1 = 4 <= 4 succeeds.
+        BatchKVCacheResource resource;
+        resource.resetBatchSize(1);
+        resource.initGroups(env.cache_config.topologyPtr());
+        resource.setBatchBlocks(0, "default", BlockIndicesType{(*blocks)[0], (*blocks)[1], (*blocks)[3]});
+        resource.setBatchCacheKeys(0, CacheKeysType{960, 961, 962});
+        auto req = backend->impl_->planCompletedDecode(resource, 24);
+        ASSERT_FALSE(req.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_EQ(saves.load(), 1);
+        EXPECT_EQ(finishes.load(), 1);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 3u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeWriteKeepsHeadroomAcrossExternalUnfreezeOfFrozenPage) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard abort_guard("RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", "0.20");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config = test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+            /*local_head_num_kv=*/1, /*size_per_head=*/2);
+        initializeEnvironmentPools(env, "decode_external_unfreeze", 20);
+        ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+        auto blocks = env.device_pool->malloc(5);
+        ASSERT_TRUE(blocks);
+        env.device_pool->incRef(*blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+        // Pre-freeze 4 of 20 blocks (exact aggregate limit = 4).
+        for (size_t i = 0; i < 4; ++i) {
+            env.device_pool->freezeBlock((*blocks)[i]);
+        }
+        ASSERT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 4u);
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::atomic<bool>  a_gate_ready{false};
+        std::atomic<bool>  b_close_notified{false};
+        std::promise<void> entered_a, release_a, closed_b;
+        auto a_in_sdk = entered_a.get_future();
+        auto a_go     = release_a.get_future().share();
+        auto b_closed = closed_b.get_future();
+        std::atomic<bool> a_released{false};
+        auto unblock_a = [&] {
+            if (!a_released.exchange(true)) {
+                release_a.set_value();
+            }
+        };
+        std::atomic<int> starts{0}, saves{0}, finishes{0};
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).Times(2).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                const int idx = ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "unfreeze-session-" + std::to_string(idx);
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        row.push_back({spec_name, "pace://unfreeze:" + std::to_string(idx) + ":" + std::to_string(k)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        // Only Write A ({b0}) reaches SDK save; Write B ({b4}) must be rejected before SDK save.
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto& uris, const auto&, const auto&) {
+                ++saves;
+                entered_a.set_value();
+                a_gate_ready.store(a_go.wait_for(kSettlementWait) == std::future_status::ready);
+                return std::make_pair(true, uris);
+            }));
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).Times(2).WillRepeatedly(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                ++finishes;
+                const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                if (locations.empty() && offset && *offset == 0 && !b_close_notified.exchange(true)) {
+                    closed_b.set_value();
+                }
+                return true;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "decode-ext-unfreeze";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 2;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "ext_unfreeze_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+        block_tree_cache_detail::ScopeRollback unblock_a_guard([&] {
+            unblock_a();
+        });
+
+        auto make_req = [&](BlockIdxType blk, CacheKeysType::value_type key) {
+            BatchKVCacheResource resource;
+            resource.resetBatchSize(1);
+            resource.initGroups(env.cache_config.topologyPtr());
+            resource.setBatchBlocks(0, "default", BlockIndicesType{blk});
+            resource.setBatchCacheKeys(0, CacheKeysType{key});
+            return backend->impl_->planCompletedDecode(resource, 8);
+        };
+
+        // Write A on already-frozen b0 must be admitted AND still retain b0 in its headroom lease.
+        auto req_a = make_req((*blocks)[0], 970);
+        ASSERT_FALSE(req_a.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_a))));
+        ASSERT_EQ(a_in_sdk.wait_for(kSetupWait), std::future_status::ready);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 1u);
+        }
+
+        // Separate owner unfreezes b0 while Write A is still pending in SDK.
+        env.device_pool->decTreeRef((*blocks)[0], BlockTreeRefType::FROZEN);
+        ASSERT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 3u);
+        ASSERT_FALSE(env.device_pool->isFrozen((*blocks)[0]));
+
+        // Write B on 5th page b4 must still see b0's pending reservation (3 + 1 + 1 = 5 > 4)
+        // and reject cleanly before SDK save without risking 5/20 abort on dual UNKNOWN.
+        auto req_b = make_req((*blocks)[4], 980);
+        ASSERT_FALSE(req_b.empty());
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_b))));
+        ASSERT_EQ(b_closed.wait_for(kSettlementWait), std::future_status::ready);
+
+        unblock_a();
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_TRUE(a_gate_ready.load());
+        EXPECT_EQ(starts.load(), 2);
+        EXPECT_EQ(saves.load(), 1);
+        EXPECT_EQ(finishes.load(), 2);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 3u);
+        EXPECT_EQ(env.device_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, DecodeOverlappingWriteWithZeroNewBlocksChecksCurrentFrozenHeadroom) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        for (const bool test_per_pool : {false, true}) {
+            SCOPED_TRACE(test_per_pool);
+            autil::EnvGuard abort_guard(
+                "RTP_LLM_REMOTE_CACHE_QUARANTINE_ABORT_RATIO", test_per_pool ? "0" : "0.20");
+            BackendEnvironment env;
+            env.cache_config = test::makeSimpleMhaCacheConfig(
+                /*layer_num=*/1, /*block_num=*/20, /*tokens_per_block=*/8, DataType::TYPE_FP16,
+                /*local_head_num_kv=*/1, /*size_per_head=*/2);
+            initializeEnvironmentPools(env, "decode_overlap_zero_new", 20);
+            ASSERT_EQ(env.device_pool->totalBlocksNum(), 20u);
+
+            // 20% aggregate cap = 4 blocks; 30% pool lower cap = 6 blocks.
+            const size_t cap = test_per_pool ? 6 : 4;
+            auto blocks      = env.device_pool->malloc(cap + 1);
+            ASSERT_TRUE(blocks);
+            env.device_pool->incRef(*blocks);
+            block_tree_cache_detail::ScopeRollback release_blocks([&] { env.device_pool->decRef(*blocks); });
+
+            auto client = std::make_shared<MockClientWrapper>();
+            std::atomic<bool>  a_gate_ready{false};
+            std::atomic<bool>  b_close_notified{false};
+            std::promise<void> entered_a, release_a, closed_b;
+            auto a_in_sdk = entered_a.get_future();
+            auto a_go     = release_a.get_future().share();
+            auto b_closed = closed_b.get_future();
+            std::atomic<bool> a_released{false};
+            auto unblock_a = [&] {
+                if (!a_released.exchange(true)) {
+                    release_a.set_value();
+                }
+            };
+            std::atomic<int> starts{0}, saves{0}, finishes{0};
+            std::unique_ptr<MockQuiescentKVCMBackend> backend;
+            EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+            EXPECT_CALL(*client, shutdown()).Times(1);
+            EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).Times(2).WillRepeatedly(Invoke(
+                [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                    const int idx = ++starts;
+                    kv_cache_manager::WriteLocation location;
+                    location.write_session_id = "overlap-zero-new-" + std::to_string(idx);
+                    location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                    for (size_t k = 0; k < keys.size(); ++k) {
+                        kv_cache_manager::Location row;
+                        for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                            row.push_back({spec_name, "pace://zero:" + std::to_string(idx) + ":" + std::to_string(k)});
+                        }
+                        location.locations.push_back(std::move(row));
+                    }
+                    return std::make_pair(true, std::move(location));
+                }));
+            EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).WillOnce(Invoke(
+                [&](const auto&, const auto& uris, const auto&, const auto&) {
+                    ++saves;
+                    entered_a.set_value();
+                    a_gate_ready.store(a_go.wait_for(kSettlementWait) == std::future_status::ready);
+                    return std::make_pair(true, uris);
+                }));
+            EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).Times(2).WillRepeatedly(Invoke(
+                [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                    ++finishes;
+                    const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                    if (locations.empty() && offset && *offset == 0 && !b_close_notified.exchange(true)) {
+                        closed_b.set_value();
+                    }
+                    return true;
+                }));
+
+            KVCacheConfig config;
+            config.kvcm_server_address          = "unused-test-address";
+            config.kvcm_instance_id_salt        = test_per_pool ? "overlap-zero-pool" : "overlap-zero-agg";
+            config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+            config.kvcm_asyncwrapper_thread_num = 2;
+            config.kvcm_asyncwrapper_queue_size = 8;
+            auto parallel                               = singleRankConfig();
+            parallel.role_type                          = RoleType::DECODE;
+            parallel.tp_size                            = 1;
+            parallel.prefill_cp_config.prefill_cp_size  = 1;
+            parallel.prefill_cp_config.kv_cache_sharded = false;
+            RuntimeConfig runtime;
+            runtime.model_name = "overlap_zero_new_test";
+            backend = std::make_unique<MockQuiescentKVCMBackend>(
+                env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+            ASSERT_TRUE(initSingleRank(*backend, env));
+            block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+                backend->proveMockQuiescence();
+                backend->shutdown();
+            });
+            block_tree_cache_detail::ScopeRollback unblock_a_guard([&] {
+                unblock_a();
+            });
+
+            auto make_req = [&](BlockIdxType blk, CacheKeysType::value_type key) {
+                BatchKVCacheResource resource;
+                resource.resetBatchSize(1);
+                resource.initGroups(env.cache_config.topologyPtr());
+                resource.setBatchBlocks(0, "default", BlockIndicesType{blk});
+                resource.setBatchCacheKeys(0, CacheKeysType{key});
+                return backend->impl_->planCompletedDecode(resource, 8);
+            };
+
+            // Write A reserves unfrozen block b0 and stalls inside SDK save.
+            auto req_a = make_req((*blocks)[0], 985);
+            ASSERT_FALSE(req_a.empty());
+            ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_a))));
+            ASSERT_EQ(a_in_sdk.wait_for(kSetupWait), std::future_status::ready);
+            {
+                std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+                EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 1u);
+            }
+
+            // External freezes fill up the entire headroom cap while b0 remains unfrozen & reserved.
+            for (size_t i = 1; i <= cap; ++i) {
+                env.device_pool->freezeBlock((*blocks)[i]);
+            }
+            ASSERT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), cap);
+            ASSERT_FALSE(env.device_pool->isFrozen((*blocks)[0]));
+
+            // Overlapping Write B adds 0 new blocks, yet FROZEN (cap) + unfrozen reserved (1) exceeds headroom.
+            auto req_b = make_req((*blocks)[0], 985);
+            ASSERT_FALSE(req_b.empty());
+            ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req_b))));
+            ASSERT_EQ(b_closed.wait_for(kSettlementWait), std::future_status::ready);
+
+            unblock_a();
+            {
+                std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+                ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                    lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+            }
+            EXPECT_TRUE(a_gate_ready.load());
+            EXPECT_EQ(starts.load(), 2);
+            EXPECT_EQ(saves.load(), 1);
+            EXPECT_EQ(finishes.load(), 2);
+            EXPECT_EQ(env.device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), cap);
+            EXPECT_EQ(env.device_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+            {
+                std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+                EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+            }
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, ShardedEqualBytesShortPayloadFailsBufferSafeWithoutAbort) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config.dtype              = DataType::TYPE_FP16;
+        env.cache_config.layer_num          = 3;
+        env.cache_config.seq_size_per_block = 8;
+        auto full                           = defaultCacheGroupPolicy(CacheGroupType::FULL);
+        auto state                          = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        state.enable_prefix_reuse           = true;
+        state.cp_mapping                    = CpBlockMappingMode::COMPACT_LAST_RANK;
+        state.cp_slice                      = CpBlockSliceMode::EQUAL_BYTES;
+        state.sliding_window_size           = 16;
+        env.cache_config.fromGroupedSpecs(
+            {test::makeMhaSpec("full", 8, DataType::TYPE_FP16, 1, 2),
+             test::makeMhaSpec("state", 16, DataType::TYPE_FP16, 1, 2)},
+            {{0}, {1, 2}},
+            {CacheGroupType::FULL, CacheGroupType::SWA},
+            {"full", "state"},
+            {full, state});
+        env.cache_config.finalizeBlockNums(16, RuntimeConfig{});
+        initializeEnvironmentPools(env, "sharded_equal_bytes_short", 16);
+
+        const auto full_pool  = env.pools_by_tag.at("full");
+        const auto state_pool = env.pools_by_tag.at("state");
+        auto       full_blocks  = full_pool->malloc(2);
+        auto       state_blocks = state_pool->malloc(1);
+        ASSERT_TRUE(full_blocks);
+        ASSERT_TRUE(state_blocks);
+        full_pool->incRef(*full_blocks);
+        state_pool->incRef(*state_blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] {
+            full_pool->decRef(*full_blocks);
+            state_pool->decRef(*state_blocks);
+        });
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::atomic<int>  starts{0}, saves{0}, closes{0};
+        std::atomic<bool> bad_close{false};
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "sharded-short-session";
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        (void)spec;
+                        row.push_back({spec_name, "pace://sharded-short:" + spec_name});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(0);
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                ++closes;
+                const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                bad_close          = !locations.empty() || !offset || *offset != 0;
+                return true;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "sharded-short-salt";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 1;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 2;
+        parallel.prefill_cp_config.kv_cache_sharded = true;
+        RuntimeConfig runtime;
+        runtime.model_name = "sharded_equal_bytes_short_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        decltype(backend->impl_->file_resolver_) original;
+        block_tree_cache_detail::ScopeRollback restore_resolver([&] {
+            if (backend && backend->impl_ && original) {
+                backend->impl_->file_resolver_.swap(original);
+            }
+        });
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+
+        for (int layer : {1, 2}) {
+            const auto baseline_parts = backend->impl_->file_resolver_(layer, "state", (*state_blocks)[0]);
+            ASSERT_EQ(baseline_parts.size(), 1u);
+            ASSERT_TRUE(baseline_parts[0].is_cuda);
+            ASSERT_NE(baseline_parts[0].addr, nullptr);
+            ASSERT_GT(baseline_parts[0].size_bytes, 1u);
+            ASSERT_EQ(baseline_parts[0].size_bytes % 4u, 0u);
+        }
+
+        RemoteOperationRequestPB pb_req;
+        pb_req.add_uris("pace://sharded-short-check");
+        for (int peer : {0, 1}) {
+            kv_cache_manager::BlockBuffers ok_buffers;
+            EXPECT_TRUE(backend->impl_->prepareBlockBuffers(
+                pb_req, {"state"}, {(*state_blocks)[0]}, ok_buffers, peer));
+        }
+
+        enum FaultMode { kOddShort = 0, kMultiPart = 1, kCompensatingLayers = 2 };
+        original = backend->impl_->file_resolver_;
+        auto fault_mode = std::make_shared<std::atomic<int>>(kOddShort);
+        backend->impl_->file_resolver_ = [resolver = original, fault_mode](
+                                             int layer, const std::string& tag, int block) {
+            auto parts = resolver(layer, tag, block);
+            if (tag == "state" && !parts.empty()) {
+                const int mode = fault_mode->load(std::memory_order_acquire);
+                if (mode == kMultiPart) {
+                    parts.push_back(parts.front());
+                } else if (mode == kCompensatingLayers) {
+                    if (layer == 1) {
+                        parts.front().size_bytes /= 2;
+                    } else if (layer == 2) {
+                        parts.front().size_bytes += parts.front().size_bytes / 2;
+                    }
+                } else if (layer == 1 && parts.front().size_bytes > 1) {
+                    --parts.front().size_bytes;
+                }
+            }
+            return parts;
+        };
+
+        fault_mode->store(kMultiPart, std::memory_order_release);
+        for (int peer : {0, 1}) {
+            kv_cache_manager::BlockBuffers bad_multi_buffers;
+            EXPECT_FALSE(backend->impl_->prepareBlockBuffers(
+                pb_req, {"state"}, {(*state_blocks)[0]}, bad_multi_buffers, peer));
+        }
+
+        fault_mode->store(kCompensatingLayers, std::memory_order_release);
+        for (int peer : {0, 1}) {
+            kv_cache_manager::BlockBuffers bad_comp_buffers;
+            EXPECT_FALSE(backend->impl_->prepareBlockBuffers(
+                pb_req, {"state"}, {(*state_blocks)[0]}, bad_comp_buffers, peer));
+        }
+
+        fault_mode->store(kOddShort, std::memory_order_release);
+        for (int peer : {0, 1}) {
+            kv_cache_manager::BlockBuffers bad_odd_buffers;
+            EXPECT_FALSE(backend->impl_->prepareBlockBuffers(
+                pb_req, {"state"}, {(*state_blocks)[0]}, bad_odd_buffers, peer));
+        }
+
+        StorageRequest req;
+        req.request_id        = 990;
+        req.decode_completion = true;
+        req.keys              = std::make_shared<CacheKeysType>(CacheKeysType{990});
+        req.handles           = {
+            {StorageBlockHandle{"full", (*full_blocks)[0]}, StorageBlockHandle{"state", (*state_blocks)[0]}}};
+        req.decode_peer_blocks = std::make_shared<DecodePeerBlocks>(DecodePeerBlocks{
+            {"full", {{(*full_blocks)[0], (*full_blocks)[1]}}},
+            {"state", {{(*state_blocks)[0], (*state_blocks)[0]}}},
+        });
+        req.transfer_task.emplace(std::vector<TransferDescriptor>{}, kOperationTimeout, req.request_id);
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_EQ(starts.load(), 1);
+        EXPECT_EQ(saves.load(), 0);
+        EXPECT_EQ(closes.load(), 1);
+        EXPECT_FALSE(bad_close.load());
+        EXPECT_EQ(full_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+        EXPECT_EQ(state_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+        EXPECT_EQ(full_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+        EXPECT_EQ(state_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+        }
+    });
+}
+
+TEST_F(KVCMSubmissionBoundaryTest, UnslicedDecodeCompensatingLayerSizesFailAndMultipartPasses) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        ScopedCoreDumpOnException core_dump(true);
+        BackendEnvironment env;
+        env.cache_config.dtype              = DataType::TYPE_FP16;
+        env.cache_config.layer_num          = 2;
+        env.cache_config.seq_size_per_block = 8;
+        auto full                           = defaultCacheGroupPolicy(CacheGroupType::FULL);
+        env.cache_config.fromGroupedSpecs(
+            {test::makeMhaSpec("full", 8, DataType::TYPE_FP16, 1, 2)},
+            {{0, 1}},
+            {CacheGroupType::FULL},
+            {"full"},
+            {full});
+        env.cache_config.finalizeBlockNums(16, RuntimeConfig{});
+        initializeEnvironmentPools(env, "unsliced_two_layer_stride", 16);
+
+        const auto full_pool   = env.pools_by_tag.at("full");
+        auto       full_blocks = full_pool->malloc(1);
+        ASSERT_TRUE(full_blocks);
+        full_pool->incRef(*full_blocks);
+        block_tree_cache_detail::ScopeRollback release_blocks([&] { full_pool->decRef(*full_blocks); });
+
+        auto client = std::make_shared<MockClientWrapper>();
+        std::atomic<int>  starts{0}, saves{0}, closes{0};
+        std::atomic<bool> bad_close{false};
+        std::unique_ptr<MockQuiescentKVCMBackend> backend;
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, 300, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                ++starts;
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "unsliced-comp-session";
+                location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    kv_cache_manager::Location row;
+                    for (const auto& [spec_name, spec] : backend->impl_->group_policy_->spec_info_map()) {
+                        (void)spec;
+                        row.push_back({spec_name, "pace://unsliced-comp:" + spec_name});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, std::move(location));
+            }));
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(0);
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                ++closes;
+                const auto* offset = std::get_if<kv_cache_manager::BlockMaskOffset>(&mask);
+                bad_close          = !locations.empty() || !offset || *offset != 0;
+                return true;
+            }));
+
+        KVCacheConfig config;
+        config.kvcm_server_address          = "unused-test-address";
+        config.kvcm_instance_id_salt        = "unsliced-comp-salt";
+        config.kvcm_model_sdk_config        = R"([{"type":"pace"}])";
+        config.kvcm_asyncwrapper_thread_num = 1;
+        config.kvcm_asyncwrapper_queue_size = 8;
+        auto parallel                               = singleRankConfig();
+        parallel.role_type                          = RoleType::DECODE;
+        parallel.tp_size                            = 1;
+        parallel.prefill_cp_config.prefill_cp_size  = 2;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        RuntimeConfig runtime;
+        runtime.model_name = "unsliced_two_layer_stride_test";
+        backend = std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, config, runtime, parallel, SpeculativeExecutionConfig{}, nullptr, true, nullptr, client);
+        ASSERT_TRUE(initSingleRank(*backend, env));
+        decltype(backend->impl_->file_resolver_) original;
+        block_tree_cache_detail::ScopeRollback restore_resolver([&] {
+            if (backend && backend->impl_ && original) {
+                backend->impl_->file_resolver_.swap(original);
+            }
+        });
+        block_tree_cache_detail::ScopeRollback shutdown_backend([&] {
+            backend->proveMockQuiescence();
+            backend->shutdown();
+        });
+
+        for (int layer : {0, 1}) {
+            const auto baseline_parts = backend->impl_->file_resolver_(layer, "full", (*full_blocks)[0]);
+            ASSERT_EQ(baseline_parts.size(), 1u);
+            ASSERT_TRUE(baseline_parts[0].is_cuda);
+            ASSERT_NE(baseline_parts[0].addr, nullptr);
+            ASSERT_GT(baseline_parts[0].size_bytes, 3u);
+            ASSERT_EQ(baseline_parts[0].size_bytes % 4u, 0u);
+        }
+
+        RemoteOperationRequestPB pb_req;
+        pb_req.add_uris("pace://unsliced-comp-check");
+        for (int peer : {0, 1}) {
+            kv_cache_manager::BlockBuffers ok_buffers;
+            EXPECT_TRUE(backend->impl_->prepareBlockBuffers(
+                pb_req, {"full"}, {(*full_blocks)[0]}, ok_buffers, peer));
+        }
+
+        enum FaultMode { kCompensatingLayers = 0, kMultipart = 1 };
+        original        = backend->impl_->file_resolver_;
+        auto fault_mode = std::make_shared<std::atomic<int>>(kMultipart);
+        backend->impl_->file_resolver_ = [resolver = original, fault_mode](
+                                             int layer, const std::string& tag, int block) {
+            auto parts = resolver(layer, tag, block);
+            if (tag == "full" && !parts.empty()) {
+                if (fault_mode->load(std::memory_order_acquire) == kMultipart) {
+                    auto first      = parts.front();
+                    auto second     = first;
+                    const size_t half = first.size_bytes / 2u;
+                    first.size_bytes  = half;
+                    second.addr       = static_cast<void*>(static_cast<char*>(first.addr) + half);
+                    second.size_bytes -= half;
+                    parts             = {first, second};
+                } else {
+                    if (layer == 0) {
+                        parts.front().size_bytes /= 2u;
+                    } else if (layer == 1) {
+                        parts.front().size_bytes += parts.front().size_bytes / 2u;
+                    }
+                }
+            }
+            return parts;
+        };
+
+        fault_mode->store(kMultipart, std::memory_order_release);
+        for (int peer : {0, 1}) {
+            kv_cache_manager::BlockBuffers multipart_buffers;
+            EXPECT_TRUE(backend->impl_->prepareBlockBuffers(
+                pb_req, {"full"}, {(*full_blocks)[0]}, multipart_buffers, peer));
+            ASSERT_EQ(multipart_buffers.size(), 1u);
+            EXPECT_EQ(multipart_buffers.front().iovs.size(), 4u);
+        }
+
+        fault_mode->store(kCompensatingLayers, std::memory_order_release);
+        for (int peer : {0, 1}) {
+            kv_cache_manager::BlockBuffers bad_comp_buffers;
+            EXPECT_FALSE(backend->impl_->prepareBlockBuffers(
+                pb_req, {"full"}, {(*full_blocks)[0]}, bad_comp_buffers, peer));
+        }
+
+        StorageRequest req;
+        req.request_id         = 991;
+        req.decode_completion  = true;
+        req.keys               = std::make_shared<CacheKeysType>(CacheKeysType{991});
+        req.handles            = {{StorageBlockHandle{"full", (*full_blocks)[0]}}};
+        req.decode_peer_blocks = std::make_shared<DecodePeerBlocks>(DecodePeerBlocks{
+            {"full", {{(*full_blocks)[0], (*full_blocks)[0]}}},
+        });
+        req.transfer_task.emplace(std::vector<TransferDescriptor>{}, kOperationTimeout, req.request_id);
+        ASSERT_TRUE(backend->write(backend->prepareWrite(std::move(req))));
+        {
+            std::unique_lock<std::mutex> lock(backend->lifecycle_mutex_);
+            ASSERT_TRUE(backend->lifecycle_cv_.wait_for(
+                lock, kSettlementWait, [&] { return backend->in_flight_ == 0; }));
+        }
+        EXPECT_EQ(starts.load(), 1);
+        EXPECT_EQ(saves.load(), 0);
+        EXPECT_EQ(closes.load(), 1);
+        EXPECT_FALSE(bad_close.load());
+        EXPECT_EQ(full_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+        EXPECT_EQ(full_pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+        {
+            std::lock_guard<std::mutex> lock(backend->impl_->headroom_state_->mutex);
+            EXPECT_EQ(backend->impl_->headroom_state_->reserved_total, 0u);
+        }
+    });
 }
 
 } // namespace

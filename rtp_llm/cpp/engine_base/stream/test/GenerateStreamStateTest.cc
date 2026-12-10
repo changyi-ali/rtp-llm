@@ -6,6 +6,8 @@
 #include <future>
 #include <functional>
 #include <mutex>
+#include <numeric>
+#include <thread>
 #if USING_CUDA
 #include <c10/cuda/CUDAStream.h>
 #endif
@@ -81,13 +83,25 @@ protected:
             /*layer_num=*/3, /*block_num=*/9, /*tokens_per_block=*/2, rtp_llm::DataType::TYPE_INT8);
     }
 
-    GenerateStreamPtr createStream(const std::vector<int>& input_tokens = {1, 2, 3, 4, 5, 6},
-                                   bool                    reuse_cache  = false,
-                                   RoleType                role_type    = RoleType::PDFUSION,
-                                   const CacheConfig*      cache_config = nullptr) {
+    GenerateStreamPtr createStream(const std::vector<int>&           input_tokens = {1, 2, 3, 4, 5, 6},
+                                   bool                              reuse_cache  = false,
+                                   RoleType                          role_type    = RoleType::PDFUSION,
+                                   const CacheConfig*                cache_config = nullptr,
+                                   const SpeculativeExecutionConfig& sp_config    = SpeculativeExecutionConfig{},
+                                   bool enable_swa_async_mtp_reservation          = false) {
+        PDSepConfig pd_sep_config;
+        pd_sep_config.role_type = role_type;
         cache_manager_ = std::make_shared<KVCacheManager>(cache_config ? *cache_config : init_config(),
                                                           /*warmup=*/false,
-                                                          /*metrics_reporter=*/nullptr);
+                                                          /*metrics_reporter=*/nullptr,
+                                                          KVCacheConfig{},
+                                                          ParallelismConfig{},
+                                                          RuntimeConfig{},
+                                                          sp_config,
+                                                          pd_sep_config,
+                                                          CacheStoreConfig{},
+                                                          /*use_device_malloc_block_pool=*/false,
+                                                          enable_swa_async_mtp_reservation);
         EXPECT_TRUE(cache_manager_->init());
         ResourceContext resource_context;
         resource_context.cache_manager = cache_manager_;
@@ -140,9 +154,9 @@ TEST_F(GenerateStreamStateTest, SubmissionAloneDefersSchedulerReleaseUntilItsHan
             const auto blocks = resource.kvCache().blocks(0, "default");
             ASSERT_FALSE(blocks.empty());
             ASSERT_FALSE(stream->hasPendingAsyncBookkeeping());
-            ASSERT_TRUE(stream->beginDecodePublicationSubmission());
+            ASSERT_TRUE(stream->beginExecutionStep());
             auto submission = std::shared_ptr<void>(nullptr, [stream](void*) {
-                stream->endDecodePublicationSubmission();
+                stream->endExecutionStep();
             }); // Also drains the test-only claim after a fatal assertion.
             if (cancelled) stream->reportError(ErrorCode::CANCELLED, "cancel during handoff");
             else stream->reportEvent(StreamEvents::GenerateDone);
@@ -194,16 +208,18 @@ TEST_F(GenerateStreamStateTest, UnknownWriterReleasesOrdinaryResourcesButKeepsNa
                 if (all_frozen) release_frozen(); // Preserve assertion diagnostics if freezing regresses.
                 {
                     std::lock_guard<std::mutex> lock(*stream->mutex_);
-                    stream->unknown_decode_publication_.reset();
+                    stream->async_bookkeeping_->unknown_gpu_use = false;
+                    stream->async_bookkeeping_->unknown_gpu_kv_frozen = false;
+                    stream->unknown_gpu_self_hold_.owner.reset();
                 }
                 stream->releaseResource();
             });
             std::shared_ptr<void> worker;
             std::shared_ptr<void> submission;
             if (pending_submission) {
-                ASSERT_TRUE(stream->beginDecodePublicationSubmission());
+                ASSERT_TRUE(stream->beginExecutionStep());
                 submission = std::shared_ptr<void>(nullptr, [stream](void*) {
-                    stream->endDecodePublicationSubmission();
+                    stream->endExecutionStep();
                 });
             }
             if (pending_worker) {
@@ -217,7 +233,7 @@ TEST_F(GenerateStreamStateTest, UnknownWriterReleasesOrdinaryResourcesButKeepsNa
                     for (auto block : blocks) pool->decTreeRef(block, BlockTreeRefType::FROZEN);
             }); // Drops before mock_quiescence on assertion early return.
             if (cancelled) stream->reportError(ErrorCode::CANCELLED, "original cancellation");
-            stream->retainUnknownDecodePublication(stream);
+            stream->retainUnknownGpuUse(stream);
             const auto expected = cancelled ? ErrorCode::CANCELLED : ErrorCode::EXECUTION_EXCEPTION;
             EXPECT_TRUE(stream->hasError());
             EXPECT_TRUE(stream->hasEvent(StreamEvents::Error));
@@ -236,8 +252,9 @@ TEST_F(GenerateStreamStateTest, UnknownWriterReleasesOrdinaryResourcesButKeepsNa
             EXPECT_EQ(resource.isResourceReleased(), !pending_submission);
             submission.reset();
             EXPECT_TRUE(resource.isResourceReleased());
-            EXPECT_FALSE(stream->beginDecodePublicationSubmission());
-            EXPECT_EQ(stream->unknown_decode_publication_.get(), stream.get());
+            EXPECT_FALSE(stream->beginExecutionStep());
+            ASSERT_TRUE(stream->async_bookkeeping_->unknown_gpu_use);
+            EXPECT_EQ(stream->unknown_gpu_self_hold_.owner.get(), stream.get());
             EXPECT_TRUE(resource.kvCache().blocks(0, "default").empty());
             EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
             EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
@@ -245,7 +262,7 @@ TEST_F(GenerateStreamStateTest, UnknownWriterReleasesOrdinaryResourcesButKeepsNa
                 EXPECT_TRUE(pool->isAllocated(block));
                 EXPECT_EQ(pool->refCount(block), 1u); // Aggregate native tree hold, not an ordinary pin.
             }
-            stream->retainUnknownDecodePublication(stream); // Duplicate notification preserves the first error/hold.
+            stream->retainUnknownGpuUse(stream); // Duplicate notification preserves the first error/hold.
             EXPECT_EQ(stream->statusInfo().code(), expected);
             external_recovery.reset(); // Another operation's recovery must not remove this writer's protection.
             for (auto block : blocks) {
@@ -263,10 +280,12 @@ TEST_F(GenerateStreamStateTest, UnknownWriterReleasesOrdinaryResourcesButKeepsNa
         auto fake = createStream({1, 2}, false, RoleType::DECODE);
         fake->streamCacheResource().fakeInitKVBlock(2);
         auto mock_quiescence = std::shared_ptr<void>(nullptr, [fake](void*) {
-            fake->unknown_decode_publication_.reset(); // No real writer exists in this test.
+            fake->async_bookkeeping_->unknown_gpu_use = false; // No real writer exists in this test.
+            fake->async_bookkeeping_->unknown_gpu_kv_frozen = false;
+            fake->unknown_gpu_self_hold_.owner.reset();
             fake->releaseResource();
         });
-        fake->retainUnknownDecodePublication(fake);
+        fake->retainUnknownGpuUse(fake);
         EXPECT_TRUE(fake->hasError());
         for (const auto& pool : cache_manager_->coordinator_manager_->groupBlockPools())
             EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
@@ -288,12 +307,8 @@ TEST_F(GenerateStreamStateTest, UnknownWriterFreezesRetainedEndpointPagesOutside
         const auto extra = pool->malloc();
         ASSERT_TRUE(extra);
         pool->incRef(*extra);
-        const auto pending_extra = pool->malloc();
-        ASSERT_TRUE(pending_extra);
-        pool->incRef(*pending_extra);
-        auto extra_requests = std::shared_ptr<void>(nullptr, [pool, confirmed = *extra, pending = *pending_extra](void*) {
+        auto extra_requests = std::shared_ptr<void>(nullptr, [pool, confirmed = *extra](void*) {
             pool->decRef(confirmed);
-            pool->decRef(pending);
         });
         auto endpoint = std::make_shared<DecodeEndpoint>();
         // A retained endpoint can own a physical page no longer in the current
@@ -308,15 +323,6 @@ TEST_F(GenerateStreamStateTest, UnknownWriterFreezesRetainedEndpointPagesOutside
             endpoint->pages["default"].push_back(std::move(page));
         }
         stream->kvCacheMutable().decode_endpoint = endpoint;
-        auto pending = std::make_shared<DecodeEndpoint>();
-        pending->pages["default"].push_back(endpoint->pages.at("default").front());
-        auto pending_page = std::make_shared<DecodeEndpoint::PageHold>();
-        pending_page->pool = pool;
-        pending_page->block = *pending_extra;
-        pending_page->pin = pool->pinForRemotePublication(*pending_extra);
-        pending->pages["default"].push_back(std::move(pending_page));
-        stream->kvCacheMutable().decode_provisional_endpoints.push_back(std::move(pending));
-        protected_blocks.push_back(*pending_extra);
         endpoint.reset();
         extra_requests.reset(); // The out-of-table allocations now have only their endpoint pins.
         std::vector<std::function<void()>> releases;
@@ -326,12 +332,14 @@ TEST_F(GenerateStreamStateTest, UnknownWriterFreezesRetainedEndpointPagesOutside
             // No real writer was submitted. Recover only this test's native holds.
             for (size_t i = 0; i < protected_blocks.size(); ++i)
                 if (pool->isAllocated(protected_blocks[i]) && pool->isFrozen(protected_blocks[i])) releases[i]();
-            stream->unknown_decode_publication_.reset();
+            stream->async_bookkeeping_->unknown_gpu_use = false;
+            stream->async_bookkeeping_->unknown_gpu_kv_frozen = false;
+            stream->unknown_gpu_self_hold_.owner.reset();
             stream->releaseResource();
         });
-        ASSERT_TRUE(stream->beginDecodePublicationSubmission());
-        auto submission = std::shared_ptr<void>(nullptr, [stream](void*) { stream->endDecodePublicationSubmission(); });
-        stream->retainUnknownDecodePublication(stream);
+        ASSERT_TRUE(stream->beginExecutionStep());
+        auto submission = std::shared_ptr<void>(nullptr, [stream](void*) { stream->endExecutionStep(); });
+        stream->retainUnknownGpuUse(stream);
         stream->releaseResource();
         EXPECT_FALSE(resource.isResourceReleased());
         submission.reset();
@@ -341,13 +349,14 @@ TEST_F(GenerateStreamStateTest, UnknownWriterFreezesRetainedEndpointPagesOutside
         for (auto block : protected_blocks) {
             EXPECT_TRUE(pool->isAllocated(block));
             EXPECT_TRUE(pool->isFrozen(block));
-            EXPECT_EQ(pool->treeRefCount(block), 1u); // Current + repeated endpoint references deduplicate.
+            EXPECT_EQ(pool->treeRefCount(block), 1u); // Current endpoint and table references deduplicate.
             EXPECT_EQ(pool->refCount(block), 1u);
         }
-        stream->retainUnknownDecodePublication(stream);
+        stream->retainUnknownGpuUse(stream);
         for (auto block : protected_blocks) EXPECT_EQ(pool->treeRefCount(block), 1u);
-        EXPECT_FALSE(stream->beginDecodePublicationSubmission());
-        EXPECT_EQ(stream->unknown_decode_publication_.get(), stream.get());
+        EXPECT_FALSE(stream->beginExecutionStep());
+        ASSERT_TRUE(stream->async_bookkeeping_->unknown_gpu_use);
+        EXPECT_EQ(stream->unknown_gpu_self_hold_.owner.get(), stream.get());
         mock_quiescence.reset();
         for (auto block : protected_blocks) EXPECT_FALSE(pool->isAllocated(block));
     }, [&] { TearDown(); cache_manager_.reset(); });
@@ -369,7 +378,9 @@ TEST_F(GenerateStreamStateTest, UnknownWriterWithoutNativeCustodyKeepsOrdinaryRe
                 // No real writer was submitted; restore this test's altered
                 // context before releasing its simulated UNKNOWN ordinary refs.
                 resource.resource_context_.cache_manager = manager;
-                stream->unknown_decode_publication_.reset();
+                stream->async_bookkeeping_->unknown_gpu_use = false;
+                stream->async_bookkeeping_->unknown_gpu_kv_frozen = false;
+                stream->unknown_gpu_self_hold_.owner.reset();
                 stream->releaseResource();
             });
             if (missing_manager) resource.resource_context_.cache_manager.reset();
@@ -383,8 +394,8 @@ TEST_F(GenerateStreamStateTest, UnknownWriterWithoutNativeCustodyKeepsOrdinaryRe
                 resource.resource_context_.cache_manager = std::make_shared<KVCacheManager>(
                     manager->cacheConfig(), false, nullptr, KVCacheConfig{}, non_owner);
             }
-            stream->retainUnknownDecodePublication(stream);
-            EXPECT_FALSE(stream->unknown_decode_kv_frozen_);
+            stream->retainUnknownGpuUse(stream);
+            EXPECT_FALSE(stream->async_bookkeeping_->unknown_gpu_kv_frozen);
             stream->releaseResource();
             stream->tryReleaseResourceAfterBookkeeping();
             EXPECT_FALSE(resource.isResourceReleased());
@@ -395,11 +406,61 @@ TEST_F(GenerateStreamStateTest, UnknownWriterWithoutNativeCustodyKeepsOrdinaryRe
                 EXPECT_FALSE(pool->isFrozen(block));
                 EXPECT_GT(pool->refCount(block), 0u);
             }
-            EXPECT_FALSE(stream->beginDecodePublicationSubmission());
+            EXPECT_FALSE(stream->beginExecutionStep());
             restore.reset();
             EXPECT_TRUE(resource.isResourceReleased());
             for (auto block : blocks) EXPECT_FALSE(pool->isAllocated(block));
         }
+    }, [&] { TearDown(); cache_manager_.reset(); });
+}
+
+TEST_F(GenerateStreamStateTest, UnknownWriterFreezeFailureSurvivesAndKeepsOrdinaryResources) {
+    autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        auto stream = createStream({1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
+        stream->generate_status_->status = StreamState::RUNNING;
+        auto& resource = stream->streamCacheResource();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        auto manager = cache_manager_;
+        auto pool = manager->coordinator_manager_->groupBlockPools().front();
+        const auto blocks = resource.kvCache().blocks(0, "default");
+        ASSERT_GE(blocks.size(), 2u);
+        ASSERT_NE(blocks[0], blocks[1]);
+
+        size_t hook_calls = 0;
+        manager->freeze_page_hook_for_test_ = [&hook_calls]() {
+            if (++hook_calls == 2) {
+                throw std::bad_alloc();
+            }
+        };
+        auto restore = std::shared_ptr<void>(nullptr, [&, stream, manager](void*) {
+            manager->freeze_page_hook_for_test_ = nullptr;
+            stream->async_bookkeeping_->unknown_gpu_use = false;
+            stream->async_bookkeeping_->unknown_gpu_kv_frozen = false;
+            stream->unknown_gpu_self_hold_.owner.reset();
+            stream->releaseResource();
+        });
+
+        EXPECT_NO_THROW(stream->retainUnknownGpuUse(stream));
+        EXPECT_EQ(hook_calls, 2u);
+        EXPECT_TRUE(stream->async_bookkeeping_->unknown_gpu_use);
+        EXPECT_FALSE(stream->async_bookkeeping_->unknown_gpu_kv_frozen);
+        EXPECT_EQ(stream->unknown_gpu_self_hold_.owner.get(), stream.get());
+
+        stream->releaseResource();
+        stream->tryReleaseResourceAfterBookkeeping();
+        EXPECT_FALSE(resource.isResourceReleased());
+        EXPECT_TRUE(stream->isDeferredReleasePending());
+        EXPECT_EQ(resource.kvCache().blocks(0, "default"), blocks);
+        for (auto block : blocks) {
+            EXPECT_TRUE(pool->isAllocated(block));
+            EXPECT_FALSE(pool->isFrozen(block));
+            EXPECT_GT(pool->refCount(block), 0u);
+        }
+        EXPECT_FALSE(stream->beginExecutionStep());
+        restore.reset();
+        EXPECT_TRUE(resource.isResourceReleased());
+        for (auto block : blocks) EXPECT_FALSE(pool->isAllocated(block));
     }, [&] { TearDown(); cache_manager_.reset(); });
 }
 
@@ -415,7 +476,7 @@ TEST_F(GenerateStreamStateTest, UnclaimedPrefillAndDecodeStillReleaseWithPublica
                 auto& resource = stream->streamCacheResource();
                 ASSERT_TRUE(resource.initKVBlock().ok());
                 ASSERT_FALSE(stream->hasPendingAsyncBookkeeping());
-                ASSERT_FALSE(stream->unknown_decode_publication_);
+                ASSERT_FALSE(stream->async_bookkeeping_->unknown_gpu_use);
                 stream->reportEvent(StreamEvents::GenerateDone);
                 EXPECT_EQ(stream->moveToNext(), StreamState::FINISHED);
                 EXPECT_TRUE(resource.isResourceReleased());
@@ -423,32 +484,6 @@ TEST_F(GenerateStreamStateTest, UnclaimedPrefillAndDecodeStillReleaseWithPublica
             }
         }, [&] { TearDown(); cache_manager_.reset(); });
     }
-}
-
-TEST_F(GenerateStreamStateTest, DecodePublicationClockComesFromFirstGenerateDoneEvent) {
-    autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
-    ::rtp_llm::test::withDecodePublicationStartup([&] {
-    auto            stream = createStream({1, 2, 3, 4}, true, RoleType::DECODE);
-    const auto      before = BatchKVCacheResource::DecodePublicationClock::now();
-    EXPECT_FALSE(stream->kvCache().decodePublicationEos());
-    stream->reportEvent(StreamEvents::GenerateDone);
-    const auto after = BatchKVCacheResource::DecodePublicationClock::now();
-    const auto eos   = stream->kvCache().decodePublicationEos();
-    ASSERT_TRUE(eos);
-    EXPECT_GE(*eos, before);
-    EXPECT_LE(*eos, after);
-    stream->reportEvent(StreamEvents::GenerateDone);
-    EXPECT_EQ(stream->kvCache().decodePublicationEos(), eos);
-    }, [&] { TearDown(); cache_manager_.reset(); });
-}
-
-TEST_F(GenerateStreamStateTest, DisabledPublicationDoesNotRecordDecodeEosClock) {
-    autil::EnvGuard disabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "0");
-    ::rtp_llm::test::withDecodePublicationStartup([&] {
-    auto            stream = createStream({1, 2, 3, 4}, true, RoleType::DECODE);
-    stream->reportEvent(StreamEvents::GenerateDone);
-    EXPECT_FALSE(stream->kvCache().decodePublicationEos());
-    }, [&] { TearDown(); cache_manager_.reset(); });
 }
 
 TEST_F(GenerateStreamStateTest, testInitialStateIsWaiting) {
@@ -731,6 +766,267 @@ TEST_F(GenerateStreamStateTest, testMtpUpperBoundSwaGrowthPrunesOnlyBeyondRetain
     unsafe_state                               = stream->getMtpAsyncDeviceState();
     unsafe_state.allow_async_cache_reservation = false;
     EXPECT_FALSE(stream->canReserveMtpCacheWithoutBookkeepingJoin(unsafe_state));
+}
+
+TEST_F(GenerateStreamStateTest, testMtpUpperBoundSwaGrowthUsesSynchronizedRetainedDecodeBound) {
+    struct Case {
+        int block_size;
+        int sliding_window;
+        int gamma;
+        int verify_width;
+        int expected_retained;
+    };
+    const std::vector<Case> cases = {
+        {256, 128, 3, 0, 3},  // DSpARK reserve=9, advance=4 => R_alloc=3 > R_async=2
+        {16, 16, 6, 0, 5},    // DSpARK reserve=18, advance=7 => R_async=5 > R_alloc=4
+        {8, 8, 5, 8, 8},      // n-gram reserve=24, advance=9 => R_async=8, using gamma+1 would keep only 7
+    };
+
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    for (const auto& c : cases) {
+        SCOPED_TRACE(::testing::Message() << "block_size=" << c.block_size << " gamma=" << c.gamma);
+        SpeculativeExecutionConfig sp_config;
+        sp_config.type              = SP_TYPE_DSPARK;
+        sp_config.gen_num_per_cycle = c.gamma;
+        if (c.verify_width > 0) {
+            sp_config.sp_dspark_ngram_mode              = "tail_extend";
+            sp_config.sp_dspark_verify_max_draft_tokens = c.verify_width;
+            sp_config.sp_dspark_confidence_mode         = "bounded";
+            sp_config.sp_dspark_verify_mode             = "packed";
+            sp_config.sp_dspark_verify_budget           = 3.4;
+        }
+        const int reserve_step = static_cast<int>(sp_config.speculativeReserveStep());
+        const int max_advance  = (c.verify_width > 0 ? c.verify_width : c.gamma) + 1;
+
+        auto config                          = test::makeSimpleMhaCacheConfig(1, 32, c.block_size, DataType::TYPE_INT8);
+        auto groups                          = config.topology().groups();
+        groups[0].policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        groups[0].policy.sliding_window_size = c.sliding_window;
+        groups[0].policy.active_tail_blocks  = 2;
+        config.setTopology(std::move(groups), config.topology().layers());
+
+        // Start on a misaligned prompt length (2*B + 1) on an async-capable DECODE worker.
+        const int prompt_length = c.block_size * 2 + 1;
+        int       host_length   = prompt_length;
+        auto      stream = createStream(
+            std::vector<int>(host_length, 1), false, RoleType::DECODE, &config, sp_config, true);
+        EXPECT_EQ(cache_manager_->swaMaxMtpAdvance(), max_advance);
+        stream->setReserveStep(reserve_step);
+        stream->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(stream->moveToNext(), StreamState::WAITING);
+        stream->setIsContextStream(false);
+        ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+
+        const auto tag = config.groupTags().front();
+        const auto& initial_blocks = stream->streamCacheResource().kvCache().blocks(0, tag);
+        std::vector<bool> prev_live(initial_blocks.size(), false);
+        for (size_t slot = 0; slot < initial_blocks.size(); ++slot) {
+            prev_live[slot] = !isNullBlockIdx(initial_blocks[slot]);
+        }
+        bool      observed_prune = false;
+        const int steps          = (c.block_size * 6) / max_advance + 3;
+        for (int round = 0; round < steps; ++round) {
+            GenerateStream::MtpAsyncDeviceState state = stream->getMtpAsyncDeviceState();
+            state.allow_async_cache_reservation       = true;
+            state.max_mtp_advance                     = max_advance;
+            state.previous_seq_len_upper_bound        = host_length;
+            state.next_seq_len_upper_bound            = host_length + max_advance;
+            if (!state.next_kv_cache_block_id_gpu.defined()) {
+                state.next_kv_cache_block_id_gpu        = torch::ones({1, 1, 1}, cuda_i32);
+                state.next_kv_cache_kernel_block_id_gpu = torch::ones({1, 1, 1}, cuda_i32);
+            }
+            stream->setMtpAsyncDeviceState(state);
+            stream->incPendingAsyncBookkeeping();
+            auto pending_guard =
+                std::shared_ptr<void>(nullptr, [stream](void*) { stream->decPendingAsyncBookkeepingAndMaybeRelease(); });
+            ASSERT_TRUE(stream->canReserveMtpCacheWithoutBookkeepingJoin(state));
+            ASSERT_FALSE(stream->needsAsyncBookkeepingJoinForKvReservation());
+            ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+
+            const auto& blocks = stream->streamCacheResource().kvCache().blocks(0, tag);
+            prev_live.resize(blocks.size(), false);
+            int live = 0;
+            for (size_t slot = 0; slot < blocks.size(); ++slot) {
+                const bool is_live = !isNullBlockIdx(blocks[slot]);
+                if (is_live) {
+                    ++live;
+                } else if (prev_live[slot]) {
+                    observed_prune = true;
+                    EXPECT_LT(slot + static_cast<size_t>(c.expected_retained), blocks.size());
+                }
+                prev_live[slot] = is_live;
+            }
+            // The allocator reserves from the next upper bound. Its two in-flight advances include this round.
+            const int64_t oldest_consumer_len = std::max<int64_t>(
+                prompt_length, static_cast<int64_t>(state.next_seq_len_upper_bound) - 2LL * max_advance - 2);
+            const int64_t earliest_token = std::max<int64_t>(0, oldest_consumer_len - c.sliding_window);
+            const size_t  first_required_slot = static_cast<size_t>(earliest_token / c.block_size);
+            for (size_t slot = first_required_slot; slot < blocks.size(); ++slot) {
+                EXPECT_FALSE(isNullBlockIdx(blocks[slot])) << "required history slot pruned at round=" << round;
+            }
+            EXPECT_LE(live, c.expected_retained);
+            host_length += (round % 2 == 0) ? 1 : max_advance;
+            stream->setSeqLength(host_length);
+        }
+        EXPECT_TRUE(observed_prune);
+
+        auto unsafe_state            = stream->getMtpAsyncDeviceState();
+        unsafe_state.max_mtp_advance = c.expected_retained * c.block_size;
+        EXPECT_FALSE(stream->canReserveMtpCacheWithoutBookkeepingJoin(unsafe_state));
+    }
+
+    // Async join bypass must reject under-provisioned prefill tails and unbounded (window==0) SWA groups.
+    for (const auto& reject_case : std::vector<std::pair<int, int>>{{64, 128}, {256, 0}}) {
+        SpeculativeExecutionConfig sp_config;
+        sp_config.type              = SP_TYPE_DSPARK;
+        sp_config.gen_num_per_cycle = 3;
+        auto config                 = test::makeSimpleMhaCacheConfig(1, 32, reject_case.first, DataType::TYPE_INT8);
+        auto groups                 = config.topology().groups();
+        groups[0].policy            = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        groups[0].policy.sliding_window_size = reject_case.second;
+        groups[0].policy.active_tail_blocks  = 2;
+        config.setTopology(std::move(groups), config.topology().layers());
+
+        auto stream = createStream(
+            std::vector<int>(reject_case.first * 3 + 1, 1), false, RoleType::DECODE, &config, sp_config, true);
+        stream->setReserveStep(sp_config.speculativeReserveStep());
+        stream->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(stream->moveToNext(), StreamState::WAITING);
+        stream->setIsContextStream(false);
+        ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+
+        GenerateStream::MtpAsyncDeviceState state;
+        state.allow_async_cache_reservation     = true;
+        state.max_mtp_advance                   = 4;
+        state.previous_seq_len_upper_bound      = reject_case.first * 3 + 1;
+        state.next_seq_len_upper_bound          = state.previous_seq_len_upper_bound + 4;
+        state.next_kv_cache_block_id_gpu        = torch::ones({1, 1, 1}, cuda_i32);
+        state.next_kv_cache_kernel_block_id_gpu = torch::ones({1, 1, 1}, cuda_i32);
+        EXPECT_FALSE(stream->canReserveMtpCacheWithoutBookkeepingJoin(state));
+    }
+
+    // Synchronous speculative execution (DECODE without stream_async/device_input/v41 gate, and PDFUSION)
+    // must not be charged the async upper-bound horizon.
+    for (const auto sync_role : {RoleType::DECODE, RoleType::PDFUSION}) {
+        SCOPED_TRACE(::testing::Message() << "sync_role=" << static_cast<int>(sync_role));
+        SpeculativeExecutionConfig sp_config;
+        sp_config.type              = SP_TYPE_DSPARK;
+        sp_config.gen_num_per_cycle = 3;
+        auto config                 = test::makeSimpleMhaCacheConfig(1, 32, 256, DataType::TYPE_INT8);
+        auto groups                 = config.topology().groups();
+        groups[0].policy            = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        groups[0].policy.sliding_window_size = 128;
+        groups[0].policy.active_tail_blocks  = 2;
+        config.setTopology(std::move(groups), config.topology().layers());
+
+        auto stream = createStream(std::vector<int>(501, 1), false, sync_role, &config, sp_config, false);
+        EXPECT_EQ(cache_manager_->swaMaxMtpAdvance(), 0);
+        stream->setReserveStep(sp_config.speculativeReserveStep());
+        stream->reportEvent(StreamEvents::CanRun);
+        if (sync_role == RoleType::DECODE) {
+            ASSERT_EQ(stream->moveToNext(), StreamState::WAITING);
+            stream->setIsContextStream(false);
+            ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+        } else {
+            ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+            stream->setIsContextStream(false);
+        }
+        // 501 + remaining=2 + reserve=9 = 512 fits in the existing 2 blocks without async horizon.
+        EXPECT_EQ(stream->estimatePeakNeedBlocks(2), 0);
+    }
+
+    // DSV4.1 multi-group SWA topology combining swa_kv (active_tail=2, validate=true) and single-tail
+    // scratch state hca_state (active_tail=1, validate=false): both retain >= 2 async pages while
+    // active_tail=1 with validate=true is still rejected.
+    for (const bool validate_scratch_tail : {false, true}) {
+        SpeculativeExecutionConfig sp_config;
+        sp_config.type              = SP_TYPE_DSPARK;
+        sp_config.gen_num_per_cycle = 3;
+        auto topology               = test::makeTestCacheTopology(/*group_num=*/2,
+                                                    /*layer_num=*/2,
+                                                    {{0}, {1}},
+                                                    /*kernel_blocks_per_kv_block=*/256,
+                                                    {CacheGroupType::SWA, CacheGroupType::SWA});
+        auto groups                 = topology->groups();
+        groups[0].policy.enable_prefix_reuse  = false;
+        groups[0].policy.sliding_window_size  = 128;
+        groups[0].policy.active_tail_blocks   = 2;
+        groups[0].policy.validate_tail_blocks = true;
+        groups[0].block_num                   = 16;
+        groups[1].policy.enable_prefix_reuse  = false;
+        groups[1].policy.sliding_window_size  = 128;
+        groups[1].policy.active_tail_blocks   = 1;
+        groups[1].policy.validate_tail_blocks = validate_scratch_tail;
+        groups[1].block_num                   = 16;
+
+        CacheConfig config;
+        config.dtype              = DataType::TYPE_INT8;
+        config.layer_num          = 2;
+        config.seq_size_per_block = 256;
+        config.setTopology(std::move(groups), topology->layers());
+
+        auto stream = createStream(std::vector<int>(513, 1), false, RoleType::DECODE, &config, sp_config, true);
+        const int   reserve_step = static_cast<int>(sp_config.speculativeReserveStep());
+        const auto& topo_groups  = cache_manager_->cacheConfig().topology().groups();
+        EXPECT_EQ(cache_manager_->swaRetainedDecodeBlocks(topo_groups[0], reserve_step), 3);
+        EXPECT_EQ(cache_manager_->swaRetainedDecodeBlocks(topo_groups[1], reserve_step), 2);
+
+        stream->setReserveStep(reserve_step);
+        stream->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(stream->moveToNext(), StreamState::WAITING);
+        stream->setIsContextStream(false);
+        ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+
+        GenerateStream::MtpAsyncDeviceState state;
+        state.allow_async_cache_reservation     = true;
+        state.max_mtp_advance                   = 4;
+        state.previous_seq_len_upper_bound      = 513;
+        state.next_seq_len_upper_bound          = 517;
+        state.next_kv_cache_block_id_gpu        = torch::ones({1, 1, 1}, cuda_i32);
+        state.next_kv_cache_kernel_block_id_gpu = torch::ones({1, 1, 1}, cuda_i32);
+        EXPECT_EQ(stream->canReserveMtpCacheWithoutBookkeepingJoin(state), !validate_scratch_tail);
+    }
+
+    // DSV4.1 opaque caches disable reuse for initial decode-side allocation (disable_decode_first_malloc_device_reuse),
+    // so effective prefill_tail stays active_tail_blocks=2 even when reuse_cache_tail_blocks=1 and stream reuse=true.
+    for (const bool disable_decode_first_reuse : {true, false}) {
+        SpeculativeExecutionConfig sp_config;
+        sp_config.type              = SP_TYPE_DSPARK;
+        sp_config.gen_num_per_cycle = 3;
+        auto config                 = test::makeSimpleMhaCacheConfig(1, 32, 256, DataType::TYPE_INT8);
+        auto groups                 = config.topology().groups();
+        groups[0].policy            = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        groups[0].policy.sliding_window_size        = 128;
+        groups[0].policy.active_tail_blocks         = 2;
+        groups[0].policy.enable_prefix_reuse        = true;
+        config.reuse_cache_tail_blocks              = 1;
+        config.disable_decode_first_malloc_device_reuse = disable_decode_first_reuse;
+        config.setTopology(std::move(groups), config.topology().layers());
+
+        auto stream = createStream(std::vector<int>(513, 1), true, RoleType::DECODE, &config, sp_config, true);
+        stream->setReserveStep(sp_config.speculativeReserveStep());
+        stream->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(stream->moveToNext(), StreamState::WAITING);
+        stream->setIsContextStream(false);
+        ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+
+        GenerateStream::MtpAsyncDeviceState state;
+        state.allow_async_cache_reservation     = true;
+        state.max_mtp_advance                   = 4;
+        state.previous_seq_len_upper_bound      = 513;
+        state.next_seq_len_upper_bound          = 517;
+        state.next_kv_cache_block_id_gpu        = torch::ones({1, 1, 1}, cuda_i32);
+        state.next_kv_cache_kernel_block_id_gpu = torch::ones({1, 1, 1}, cuda_i32);
+        EXPECT_EQ(stream->canReserveMtpCacheWithoutBookkeepingJoin(state), disable_decode_first_reuse);
+        if (!disable_decode_first_reuse) {
+            // Once committed decode moves the attention window past prefill_tail_start (slot 2 of 3),
+            // async MTP reservation becomes safe without blocking on bookkeeping joins.
+            stream->complete_token_ids_->setSeqLength(640);
+            EXPECT_FALSE(stream->canReserveMtpCacheWithoutBookkeepingJoin(state));
+            stream->complete_token_ids_->setSeqLength(641);
+            EXPECT_TRUE(stream->canReserveMtpCacheWithoutBookkeepingJoin(state));
+        }
+    }
 }
 
 TEST_F(GenerateStreamStateTest, testMallocRetryMetricsIndependentOfTerminalOutcome) {
@@ -1189,5 +1485,99 @@ TEST_F(GenerateStreamStateTest, AsyncRequestLifecycleEndsOnlyAtCommittedTerminal
     EXPECT_EQ(roots, 1u);
     EXPECT_EQ(cancelled, 1u);
     EXPECT_EQ(released, 0u);
+}
+
+TEST_F(GenerateStreamStateTest, NestedExecutionClaimPreservesStepDuringConcurrentCancel) {
+    auto  stream   = createStream({1, 2, 3, 4}, false, RoleType::DECODE);
+    auto& resource = stream->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    ASSERT_EQ(stream->curBlocksNum(), 2u);
+    stream->generate_status_->status = StreamState::RUNNING;
+
+    ASSERT_TRUE(stream->beginExecutionStep(/*decode_publication_unit=*/0));
+    stream->reportError(ErrorCode::CANCELLED, "cancel during scheduling");
+
+    // Inner executor claim must succeed while the outer step claim is held,
+    // without arming decode publication on the cancelled stream.
+    ASSERT_TRUE(stream->beginExecutionStep(/*decode_publication_unit=*/4));
+    EXPECT_EQ(resource.kvCache().decode_publication_unit, 0u);
+
+    stream->moveToNext();
+    EXPECT_TRUE(stream->isFinished());
+    EXPECT_FALSE(resource.isResourceReleased());
+
+    stream->endExecutionStep();
+    EXPECT_FALSE(resource.isResourceReleased());
+
+    stream->endExecutionStep();
+    EXPECT_TRUE(resource.isResourceReleased());
+}
+
+TEST_F(GenerateStreamStateTest, CopyCannotBypassUnknownGpuWriterReleaseGuard) {
+    auto orig = createStream({1, 2, 3, 4}, false, RoleType::DECODE);
+    orig->generate_status_->status = StreamState::RUNNING;
+    auto& resource = orig->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto pool   = cache_manager_->coordinator_manager_->groupBlockPools().front();
+    const auto blocks = resource.kvCache().blocks(0, "default");
+    ASSERT_FALSE(blocks.empty());
+
+    // Simulate a copy created before an unproven GPU writer fails native custody
+    // (e.g. non-owner/missing manager). Clearing or releasing via the copy must
+    // not drop the shared resources while the original retains the unknown writer.
+    auto saved_manager = resource.resource_context_.cache_manager;
+    auto copy = std::make_shared<NormalGenerateStream>(dynamic_cast<const NormalGenerateStream&>(*orig));
+    std::shared_ptr<NormalGenerateStream> post_unknown_copy;
+    auto cleanup       = std::shared_ptr<void>(nullptr, [&](void*) {
+        resource.resource_context_.cache_manager = saved_manager;
+        orig->async_bookkeeping_->unknown_gpu_use = false;
+        orig->async_bookkeeping_->unknown_gpu_kv_frozen = false;
+        orig->unknown_gpu_self_hold_.owner.reset();
+        if (copy) {
+            copy->unknown_gpu_self_hold_.owner.reset();
+        }
+        if (post_unknown_copy) {
+            post_unknown_copy->unknown_gpu_self_hold_.owner.reset();
+        }
+        orig->releaseResource();
+    });
+
+    resource.resource_context_.cache_manager.reset();
+    orig->retainUnknownGpuUse(orig);
+    EXPECT_FALSE(orig->async_bookkeeping_->unknown_gpu_kv_frozen);
+    ASSERT_TRUE(copy->async_bookkeeping_->unknown_gpu_use);
+    EXPECT_EQ(orig->unknown_gpu_self_hold_.owner.get(), orig.get());
+    EXPECT_EQ(copy->unknown_gpu_self_hold_.owner, nullptr);
+
+    // Copying a stream after retainUnknownGpuUse must not copy orig's self-hold.
+    post_unknown_copy = std::make_shared<NormalGenerateStream>(dynamic_cast<const NormalGenerateStream&>(*orig));
+    EXPECT_EQ(post_unknown_copy->unknown_gpu_self_hold_.owner, nullptr);
+    post_unknown_copy.reset();
+
+    // A second copy also retaining an unknown GPU writer must keep both owners independently
+    // without allocating or dropping orig under async_bookkeeping_->mu.
+    copy->retainUnknownGpuUse(copy);
+    ASSERT_TRUE(orig->async_bookkeeping_->unknown_gpu_use);
+    EXPECT_EQ(orig->unknown_gpu_self_hold_.owner.get(), orig.get());
+    EXPECT_EQ(copy->unknown_gpu_self_hold_.owner.get(), copy.get());
+
+    copy->releaseResource();
+    std::weak_ptr<GenerateStream> copy_weak = copy;
+    copy.reset();
+    EXPECT_FALSE(copy_weak.expired());
+    if (auto held = copy_weak.lock()) {
+        held->unknown_gpu_self_hold_.owner.reset();
+    }
+    EXPECT_TRUE(copy_weak.expired());
+    EXPECT_FALSE(resource.isResourceReleased());
+    for (auto block : blocks) {
+        EXPECT_TRUE(pool->isAllocated(block));
+    }
+
+    cleanup.reset();
+    EXPECT_TRUE(resource.isResourceReleased());
+    for (auto block : blocks) {
+        EXPECT_FALSE(pool->isAllocated(block));
+    }
 }
 }  // namespace rtp_llm

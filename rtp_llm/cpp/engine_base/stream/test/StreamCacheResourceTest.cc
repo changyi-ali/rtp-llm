@@ -134,14 +134,6 @@ public:
         shutdown();
     }
 
-    // Observe the existing call points without admitting a real publication.
-    // Keeping admission untouched lets the same request reach both points.
-    std::function<void(const BatchKVCacheResource&, size_t, bool)> observe_completed_decode;
-    bool captureCompletedDecode(const BatchKVCacheResource& resource, size_t end, bool finished) override {
-        if (observe_completed_decode) observe_completed_decode(resource, end, finished);
-        return false;
-    }
-
     bool is_decode_backend{false};
     StorageWriteTask prepareWrite(StorageRequest request) override {
         // Match KVCM's ordinary D write gate before the generic code takes pins.
@@ -152,15 +144,25 @@ public:
     bool allow_decode_preparation{false};
     size_t decode_reservations{0};
     size_t last_reserved_bytes{0};
+    size_t max_decode_bytes{std::numeric_limits<size_t>::max()};
+    std::chrono::milliseconds decode_publication_ttl{std::chrono::hours(1)};
+    std::function<bool()>     on_can_start_decode_publication;
     std::shared_ptr<StorageCompletionAdmission> next_decode_admission;
     std::function<bool(const BatchKVCacheResource&, size_t, DecodePublicationPrepare)> on_enqueue_completed_decode;
-    bool canStartDecodePublication(const BatchKVCacheResource&) const override {
-        return allow_decode_preparation;
+    bool canStartDecodePublication(const BatchKVCacheResource& resource) const override {
+        if (on_can_start_decode_publication) {
+            return on_can_start_decode_publication();
+        }
+        return allow_decode_preparation
+               && std::chrono::steady_clock::now() < resource.decodePublicationDeadline(decode_publication_ttl);
     }
     std::shared_ptr<StorageCompletionAdmission> reserveDecodePublication(size_t bytes) override {
         EXPECT_GT(bytes, 0u);
         ++decode_reservations;
         last_reserved_bytes = bytes;
+        if (bytes > max_decode_bytes) {
+            return nullptr;
+        }
         return next_decode_admission;
     }
     bool enqueueCompletedDecode(const BatchKVCacheResource& resource, size_t computed_end,
@@ -572,62 +574,84 @@ protected:
         ASSERT_TRUE(resource.initKVBlock().ok());
         ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
         observations_ = std::make_shared<PublicationObservations>();
+        if (role == RoleType::DECODE) {
+            cache_manager_->initDecodePublicationHandoff();
+        }
         std::weak_ptr<KVCacheManager> manager = cache_manager_;
-        backend_->observe_completed_decode = [manager, observations = observations_](const auto& value, size_t end, bool done) {
-            ASSERT_TRUE(done);
-            ASSERT_EQ(value.batchSize(), 1);
-            const auto live_manager = manager.lock();
-            ASSERT_TRUE(live_manager);
-            PublicationCallSnapshot snapshot;
-            snapshot.phase = observations->phase;
-            snapshot.end = end;
-            snapshot.aligned = value.lastBlockAligned();
-            ASSERT_TRUE(value.decode_publication_keys);
-            snapshot.keys = *value.decode_publication_keys;
-            snapshot.endpoint = value.decode_endpoint;
-            if (value.decode_endpoint) snapshot.endpoint_end = value.decode_endpoint->end;
-            const auto& tags = live_manager->cacheConfig().groupTags();
-            const auto& pools = live_manager->coordinator_manager_->groupBlockPools();
-            for (size_t i = 0; i < tags.size(); ++i) {
-                auto& group = snapshot.groups[tags[i]];
-                group.physical = value.blocks(0, tags[i]);
-                group.kernel = value.kernelBlocks(0, tags[i]);
-                group.owner = value.groupBlockIds(0, tags[i]);
-                ASSERT_FALSE(group.owner.expired());
-                ASSERT_FALSE(group.physical.empty());
-                const size_t kernel_pages = tags[i] == "csa_kv" ? 2 : 1;
-                EXPECT_EQ(live_manager->cacheConfig().topology().group(tags[i]).kernelBlocksPerKvBlock(), kernel_pages);
-                EXPECT_EQ(group.kernel.size(), group.physical.size() * kernel_pages);
-                for (auto block : group.physical) {
-                    if (isNullBlockIdx(block)) continue;
-                    ASSERT_TRUE(pools[i]->isAllocated(block));
-                    group.refs.push_back(pools[i]->refCount(block));
-                    EXPECT_GT(group.refs.back(), 0u);
+        backend_->allow_decode_preparation = true;
+        backend_->next_decode_admission = std::make_shared<StorageCompletionAdmission>();
+        backend_->on_enqueue_completed_decode =
+            [manager, observations = observations_](
+                const BatchKVCacheResource&, size_t end, StorageBackend::DecodePublicationPrepare prepare_source) {
+                auto prepared = prepare_source();
+                if (!prepared) {
+                    return false;
                 }
-                if (value.decode_endpoint) {
-                    const auto blocks = value.decode_endpoint->blocks.find(tags[i]);
-                    if (blocks != value.decode_endpoint->blocks.end()) group.endpoint_blocks = blocks->second;
-                    const auto found = value.decode_endpoint->pages.find(tags[i]);
-                    if (found != value.decode_endpoint->pages.end()) {
-                        for (const auto& hold : found->second) {
-                            ASSERT_TRUE(hold);
-                            ASSERT_TRUE(hold->pool->isAllocated(hold->block));
-                            EXPECT_GT(hold->pool->refCount(hold->block), 0u);
-                            ASSERT_TRUE(hold->pin);
-                            EXPECT_EQ(hold->pin.get(), hold->pool.get());
-                            EXPECT_EQ(hold->pin.get_deleter().block, hold->block);
-                            EXPECT_NE(hold->pin.get_deleter().release, nullptr);
-                            group.pinned.push_back(hold->block);
-                            group.holds.push_back(hold);
+                const auto& value = *prepared;
+                const auto live_manager = manager.lock();
+                EXPECT_TRUE(live_manager);
+                if (!live_manager) {
+                    return false;
+                }
+                PublicationCallSnapshot snapshot;
+                snapshot.phase = observations->phase;
+                snapshot.end = end;
+                snapshot.aligned = value.lastBlockAligned();
+                EXPECT_TRUE(value.decode_publication_keys);
+                if (value.decode_publication_keys) {
+                    snapshot.keys = *value.decode_publication_keys;
+                }
+                snapshot.endpoint = value.decode_endpoint;
+                if (value.decode_endpoint) snapshot.endpoint_end = value.decode_endpoint->end;
+                const auto& tags = live_manager->cacheConfig().groupTags();
+                const auto& pools = live_manager->coordinator_manager_->groupBlockPools();
+                for (size_t i = 0; i < tags.size(); ++i) {
+                    auto& group = snapshot.groups[tags[i]];
+                    group.physical = value.blocks(0, tags[i]);
+                    group.kernel = value.kernelBlocks(0, tags[i]);
+                    group.owner = value.groupBlockIds(0, tags[i]);
+                    EXPECT_FALSE(group.owner.expired());
+                    EXPECT_FALSE(group.physical.empty());
+                    const size_t kernel_pages = tags[i] == "csa_kv" ? 2 : 1;
+                    EXPECT_EQ(live_manager->cacheConfig().topology().group(tags[i]).kernelBlocksPerKvBlock(),
+                              kernel_pages);
+                    EXPECT_EQ(group.kernel.size(), group.physical.size() * kernel_pages);
+                    if (value.decode_endpoint) {
+                        const auto blocks = value.decode_endpoint->blocks.find(tags[i]);
+                        if (blocks != value.decode_endpoint->blocks.end()) group.endpoint_blocks = blocks->second;
+                        for (auto block : group.endpoint_blocks) {
+                            if (isNullBlockIdx(block)) continue;
+                            EXPECT_TRUE(pools[i]->isAllocated(block));
+                            if (pools[i]->isAllocated(block)) {
+                                group.refs.push_back(pools[i]->refCount(block));
+                                EXPECT_GT(group.refs.back(), 0u);
+                            }
+                        }
+                        const auto found = value.decode_endpoint->pages.find(tags[i]);
+                        if (found != value.decode_endpoint->pages.end()) {
+                            for (const auto& hold : found->second) {
+                                EXPECT_TRUE(hold);
+                                if (!hold) continue;
+                                EXPECT_TRUE(hold->pool->isAllocated(hold->block));
+                                EXPECT_GT(hold->pool->refCount(hold->block), 0u);
+                                EXPECT_TRUE(hold->pin);
+                                EXPECT_EQ(hold->pin.get(), hold->pool.get());
+                                EXPECT_EQ(hold->pin.get_deleter().block, hold->block);
+                                EXPECT_NE(hold->pin.get_deleter().release, nullptr);
+                                group.pinned.push_back(hold->block);
+                                group.holds.push_back(hold);
+                            }
                         }
                     }
                 }
-            }
-            observations->calls.push_back(std::move(snapshot));
-        };
+                observations->calls.push_back(std::move(snapshot));
+                prepared.reset();
+                return true;
+            };
     }
 
     void finish(bool dspark, bool expect_capture = true) {
+        (void)expect_capture;
         auto token = torch::ones({1, 1}, torch::kInt32);
         stream_->update({token, 1}); // Context result; no complete D endpoint yet.
         ASSERT_FALSE(stream_->hasError());
@@ -635,21 +659,7 @@ protected:
         auto& resource = stream_->streamCacheResource();
         if (dspark) stream_->setReserveStep(2); // Two accepted tokens below; no real proposer is run.
         ASSERT_TRUE(resource.incrKVBlock().ok());
-        if (dspark && expect_capture) {
-            const auto& value = resource.kvCache();
-            const auto& tags = cache_manager_->cacheConfig().groupTags();
-            auto ids = torch::full({static_cast<int64_t>(tags.size()), 1, value.curBlocksNum()},
-                                   NULL_BLOCK_IDX, torch::kInt32);
-            for (size_t i = 0; i < tags.size(); ++i) {
-                const auto& blocks = value.blocks(0, tags[i]);
-                std::copy(blocks.begin(), blocks.end(), ids.data_ptr<int32_t>() + i * ids.size(2));
-            }
-            auto endpoint = cache_manager_->retainDecodeEndpoint(ids, tags, 0, 256);
-            ASSERT_TRUE(endpoint);
-            ASSERT_FALSE(endpoint->pages.empty());
-            stream_->setDecodePublicationCandidates({endpoint});
-            endpoint.reset(); // Only the real request resource owns it from here.
-        }
+        resource.kvCacheMutable().decode_publication_unit = 256;
         if (dspark) {
             auto buffer = std::make_shared<SpeculativeExecutorStreamOutput>();
             buffer->tokens = torch::zeros({1, 6}, torch::kInt32);
@@ -671,69 +681,46 @@ protected:
         ASSERT_FALSE(stream_->hasError());
         ASSERT_EQ(stream_->seqLength(), 258);
         ASSERT_TRUE(stream_->hasEvent(StreamEvents::GenerateDone));
-        ASSERT_EQ(observations_->calls.size(), expect_capture ? 1u : 0u);
-        if (expect_capture) {
-            EXPECT_EQ(observations_->calls[0].end, 257u);
-        }
-        if (!dspark) {
-            EXPECT_EQ(static_cast<bool>(resource.kvCache().decode_endpoint), expect_capture);
-        }
+        EXPECT_TRUE(observations_->calls.empty());
+        EXPECT_FALSE(resource.kvCache().decode_endpoint);
+        const bool should_record = stream_->resourceContext().role_type == RoleType::DECODE
+                                   && remoteCacheDecodePublicationEnabled() && resource.kvCache().decode_publication_unit != 0;
+        EXPECT_EQ(resource.kvCache().decode_release_computed_end,
+                  should_record ? std::optional<size_t>{257u} : std::nullopt);
         EXPECT_FALSE(resource.isResourceReleased());
     }
 
-    void compareCalls(bool dspark) {
-        ASSERT_EQ(observations_->calls.size(), 2u);
-        const auto& before = observations_->calls[0];
-        const auto& after = observations_->calls[1];
-        EXPECT_EQ(after.phase, "release");
-        EXPECT_EQ(before.end, after.end);
-        EXPECT_EQ(before.endpoint_end, after.endpoint_end);
-        EXPECT_EQ(before.keys, after.keys);
-        EXPECT_FALSE(before.keys.empty());
-        EXPECT_EQ(before.aligned, after.aligned);
-        ASSERT_EQ(before.groups.size(), after.groups.size());
-        for (const auto& [tag, group] : before.groups) {
+    void verifyReleaseCall(bool dspark) {
+        ASSERT_EQ(observations_->calls.size(), 1u);
+        const auto& released = observations_->calls[0];
+        EXPECT_EQ(released.phase, "release");
+        EXPECT_EQ(released.end, 257u);
+        EXPECT_EQ(released.endpoint_end, 256u);
+        EXPECT_FALSE(released.keys.empty());
+        EXPECT_TRUE(released.aligned);
+        EXPECT_TRUE(released.endpoint.expired());
+        for (const auto& [tag, group] : released.groups) {
             SCOPED_TRACE(tag);
-            const auto& released = after.groups.at(tag);
-            EXPECT_EQ(group.physical, released.physical);
-            EXPECT_EQ(group.kernel, released.kernel);
-            EXPECT_EQ(group.endpoint_blocks, released.endpoint_blocks);
-            EXPECT_EQ(group.refs, released.refs);
-            EXPECT_FALSE(group.owner.owner_before(released.owner));
-            EXPECT_FALSE(released.owner.owner_before(group.owner));
-            EXPECT_EQ(group.pinned, released.pinned);
-            ASSERT_EQ(group.holds.size(), released.holds.size());
-            for (size_t i = 0; i < group.holds.size(); ++i) {
-                EXPECT_FALSE(group.holds[i].owner_before(released.holds[i]));
-                EXPECT_FALSE(released.holds[i].owner_before(group.holds[i]));
-                EXPECT_TRUE(released.holds[i].expired());
+            EXPECT_TRUE(group.owner.expired());
+            EXPECT_FALSE(group.endpoint_blocks.empty());
+            EXPECT_FALSE(group.pinned.empty());
+            EXPECT_FALSE(group.holds.empty());
+            for (const auto& hold : group.holds) {
+                EXPECT_TRUE(hold.expired());
             }
         }
-        EXPECT_FALSE(before.endpoint.owner_before(after.endpoint));
-        EXPECT_FALSE(after.endpoint.owner_before(before.endpoint));
-        EXPECT_TRUE(after.endpoint.expired());
         if (dspark) {
-            EXPECT_EQ(before.endpoint_end, 256u);
-            EXPECT_FALSE(before.groups.at("csa_state").pinned.empty());
-            EXPECT_FALSE(before.groups.at("swa_kv").pinned.empty());
-            EXPECT_FALSE(before.groups.at("csa_kv").pinned.empty());
             EXPECT_EQ(cache_manager_->cacheConfig().mtp_sub_configs.size(), 1u);
             EXPECT_EQ(cache_manager_->cacheConfig().layerIdsForGroup("swa_kv").size(), 4u);
-        } else {
-            EXPECT_EQ(before.endpoint_end, 256u); // Ordinary Decode also retains its complete native endpoint.
-            for (const auto& [tag, group] : before.groups) {
-                SCOPED_TRACE(tag);
-                EXPECT_FALSE(group.endpoint_blocks.empty());
-                EXPECT_FALSE(group.pinned.empty());
-                EXPECT_FALSE(group.holds.empty());
-            }
         }
         for (const auto& pool : cache_manager_->coordinator_manager_->groupBlockPools())
             EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
     }
 
     void cleanup() {
-        if (backend_) backend_->observe_completed_decode = {};
+        if (backend_) {
+            backend_->on_enqueue_completed_decode = {};
+        }
         if (stream_) {
             stream_->streamCacheResource().setNeedReleaseResource(true);
             stream_->releaseResource();
@@ -774,7 +761,7 @@ TEST_F(PublicationCallPointTest, CompletedDecodeKeepsMapsOwnersAndReleasePolicy)
                     });
                     EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
                     EXPECT_TRUE(stream_->isDeferredReleasePending());
-                    EXPECT_EQ(observations_->calls.size(), 1u);
+                    EXPECT_TRUE(observations_->calls.empty());
                     EXPECT_FALSE(stream_->streamCacheResource().isResourceReleased());
                     worker.reset();
                 } else {
@@ -783,9 +770,9 @@ TEST_F(PublicationCallPointTest, CompletedDecodeKeepsMapsOwnersAndReleasePolicy)
                 ASSERT_FALSE(HasFatalFailure());
                 EXPECT_TRUE(stream_->streamCacheResource().isResourceReleased());
                 if (mode == Release::CANCELLED) {
-                    EXPECT_EQ(observations_->calls.size(), 1u);
+                    EXPECT_TRUE(observations_->calls.empty());
                 } else {
-                    compareCalls(dspark); // Physical maps, endpoint pages and weak owner/pin lifetimes.
+                    verifyReleaseCall(dspark);
                     ASSERT_FALSE(HasFatalFailure());
                 }
                 if (mode == Release::LOCAL_TREE) {
@@ -798,7 +785,7 @@ TEST_F(PublicationCallPointTest, CompletedDecodeKeepsMapsOwnersAndReleasePolicy)
                     }
                 }
                 stream_->releaseResource(); // Public release stays idempotent in every mode.
-                EXPECT_EQ(observations_->calls.size(), mode == Release::CANCELLED ? 1u : 2u);
+                EXPECT_EQ(observations_->calls.size(), mode == Release::CANCELLED ? 0u : 1u);
                 cleanup();
             }
         }
@@ -812,17 +799,19 @@ TEST_F(PublicationCallPointTest, DSparkRemoteRejectionKeepsOriginalOpaqueLocalIn
             prepare(true);
             ASSERT_FALSE(HasFatalFailure());
             if (enabled[0] == '1') {
-                cache_manager_->initDSparkPublicationHandoff();
+                cache_manager_->initDecodePublicationHandoff();
             }
             auto& resource = stream_->streamCacheResource();
             resource.resource_context_.enable_device_cache = true;
             auto& kv = resource.kvCacheMutable();
-            kv.dspark_decode_publication_unit = 256;
             finish(true, false);
+            kv.decode_publication_unit = enabled[0] == '1' ? 256u : 0u;
             ASSERT_FALSE(HasFatalFailure());
             ASSERT_FALSE(resource.cacheKeys(0).empty());
             const auto original_key = resource.cacheKeys(0).front();
-            kv.dspark_release_computed_end = 257;
+            kv.decode_release_computed_end = 257;
+            backend_->on_enqueue_completed_decode = {};
+            backend_->next_decode_admission.reset();
             backend_->allow_decode_preparation = true; // Reject before detaching the request pages.
             EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
             EXPECT_EQ(backend_->decode_reservations, enabled[0] == '1' ? 1u : 0u);
@@ -843,15 +832,13 @@ TEST_F(PublicationCallPointTest, DSparkDeferSkipsNoNewCheckpointAndReleasesNonRe
         // 1) prefillComputedEnd() already covers aligned checkpoint -> skip before reserving.
         prepare(true);
         ASSERT_FALSE(HasFatalFailure());
-        cache_manager_->initDSparkPublicationHandoff();
         {
             auto& resource = stream_->streamCacheResource();
             auto& kv = resource.kvCacheMutable();
-            kv.dspark_decode_publication_unit = 256;
             finish(true, false);
             ASSERT_FALSE(HasFatalFailure());
             kv.recordPrefillComputedEnd(256);
-            kv.dspark_release_computed_end = 257;
+            kv.decode_release_computed_end = 257;
             backend_->allow_decode_preparation = true;
             EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
             EXPECT_EQ(backend_->decode_reservations, 0u);
@@ -915,7 +902,7 @@ TEST_F(PublicationCallPointTest, DSparkDeferSkipsNoNewCheckpointAndReleasesNonRe
         cache_manager_->stopFrozenTaskRecovery();
         cache_manager_->stopMissingCleanup();
         cache_manager_->stopMetricsReporter();
-        cache_manager_->initDSparkPublicationHandoff();
+        cache_manager_->initDecodePublicationHandoff();
         backend_ = std::make_shared<StreamReadStorageBackend>();
         backend_->is_decode_backend = true;
         backend_->allow_decode_preparation = true;
@@ -964,10 +951,11 @@ TEST_F(PublicationCallPointTest, DSparkDeferSkipsNoNewCheckpointAndReleasesNonRe
             finish(true, false);
             ASSERT_FALSE(HasFatalFailure());
             auto& kv = resource.kvCacheMutable();
-            kv.dspark_decode_publication_unit = 256;
-            kv.dspark_release_computed_end = 257;
+            kv.decode_publication_unit = 256;
+            kv.decode_release_computed_end = 257;
             const size_t full_blocks = kv.blocks(0, "csa_kv").size();
             ASSERT_EQ(full_blocks, 2u);
+            const size_t publishable_full_blocks = 1u; // Slot 1 is a partial unpublishable tail beyond aligned_end=256.
             ASSERT_GT(kv.blocks(0, "swa_kv").size(), 0u);
 
             StorageBackend::DecodePublicationPrepare pending_prepare;
@@ -995,16 +983,17 @@ TEST_F(PublicationCallPointTest, DSparkDeferSkipsNoNewCheckpointAndReleasesNonRe
             EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
             ASSERT_FALSE(HasFatalFailure());
             EXPECT_TRUE(resource.isResourceReleased());
-            EXPECT_EQ(backend_->last_reserved_bytes, full_blocks * pools[full_idx]->blockSizeBytes());
+            EXPECT_EQ(backend_->last_reserved_bytes, publishable_full_blocks * pools[full_idx]->blockSizeBytes());
             if (mode == EnqueueMode::Reject || mode == EnqueueMode::Throw) {
                 EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
                 EXPECT_EQ(pools[swa_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
                 EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
                 ASSERT_NO_FATAL_FAILURE(expect_free_qps(1.0));
             } else if (mode == EnqueueMode::AcceptedThenDiscarded) {
-                // Non-reusable SWA blocks were released immediately; FULL blocks stay held until callback is discarded.
+                // Non-reusable SWA blocks and trailing unpublishable FULL blocks were released immediately;
+                // publishable FULL blocks stay held until callback is discarded.
                 EXPECT_EQ(pools[swa_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
-                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), full_blocks);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), publishable_full_blocks);
                 EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
                 ASSERT_NO_FATAL_FAILURE(expect_free_qps(0.0));
                 pending_prepare = {};
@@ -1012,9 +1001,10 @@ TEST_F(PublicationCallPointTest, DSparkDeferSkipsNoNewCheckpointAndReleasesNonRe
                 EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
                 ASSERT_NO_FATAL_FAILURE(expect_free_qps(1.0));
             } else if (mode == EnqueueMode::DeferPrepare) {
-                // Non-reusable SWA blocks were released immediately; FULL blocks await prepare_source.
+                // Non-reusable SWA blocks and trailing unpublishable FULL blocks were released immediately;
+                // publishable FULL blocks await prepare_source.
                 EXPECT_EQ(pools[swa_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
-                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), full_blocks);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), publishable_full_blocks);
                 ASSERT_NO_FATAL_FAILURE(expect_free_qps(0.0));
                 ASSERT_TRUE(pending_prepare);
                 auto prepared = pending_prepare();
@@ -2021,14 +2011,20 @@ TEST_F(StreamCacheResourceTest, CompletedPublicationKeepsRemoteAndLocalKeysIndep
 
         std::shared_ptr<const CacheKeysType> remote_keys;
         int captures = 0;
-        backend->observe_completed_decode = [&](const BatchKVCacheResource& cache, size_t end, bool finished) {
-            EXPECT_EQ(end, 6u);
-            EXPECT_TRUE(finished);
-            EXPECT_EQ(cache.cacheKeys(0), original_keys);
-            remote_keys = cache.decode_publication_keys;
-            ++captures;
-            cache.decodeCompletionSubmitted() = true;
-        };
+        backend->on_enqueue_completed_decode =
+            [&](const BatchKVCacheResource&, size_t end, StorageBackend::DecodePublicationPrepare prepare_source) {
+                EXPECT_EQ(end, 6u);
+                auto prepared = prepare_source();
+                EXPECT_TRUE(prepared);
+                if (!prepared) {
+                    return false;
+                }
+                EXPECT_EQ(prepared->cacheKeys(0),
+                          CacheKeysType(original_keys.begin(), original_keys.begin() + 2));
+                remote_keys = prepared->decode_publication_keys;
+                ++captures;
+                return true;
+            };
         stream_->vocab_size_ = 1000;
         stream_->reportEventWithoutLock(StreamEvents::GenerateDone);
         stream_->generate_status_->status = StreamState::FINISHED;
@@ -2037,12 +2033,14 @@ TEST_F(StreamCacheResourceTest, CompletedPublicationKeepsRemoteAndLocalKeysIndep
         update.force_update_info = true;
         stream_->update(update);
         ASSERT_EQ(stream_->seqLength(), 7);
-        resource.publishCompletedDecode(6);
+        resource.kvCacheMutable().decode_publication_unit = 2;
+        resource.kvCacheMutable().decode_release_computed_end = 6;
+
+        stream_->releaseResource();
+        backend->shutdown();
         ASSERT_TRUE(remote_keys);
         ASSERT_EQ(remote_keys->size(), 3u);
         EXPECT_EQ(captures, 1);
-        EXPECT_EQ(resource.cacheKeys(0), original_keys);
-        EXPECT_FALSE(resource.kvCache().lastBlockAligned());
         EXPECT_FALSE(resource.kvCache().decode_publication_keys);
 
         auto expected = std::make_shared<BatchKVCacheResource>();
@@ -2051,12 +2049,8 @@ TEST_F(StreamCacheResourceTest, CompletedPublicationKeepsRemoteAndLocalKeysIndep
         EXPECT_EQ(*remote_keys, CacheKeysType(expected->cacheKeys().begin(), expected->cacheKeys().begin() + 3));
         EXPECT_NE(remote_keys->back(), original_keys.back());
 
-        stream_->releaseResource();
-        backend->shutdown();
-        EXPECT_EQ(captures, 1);
         EXPECT_THAT(cache_manager_->blockTreeCache()->getKeySnapshot().keys,
                     ::testing::UnorderedElementsAre(original_keys[0], original_keys[1]));
-        EXPECT_EQ(remote_keys->size(), 3u);
     }, [&] { TearDown(); stream_.reset(); cache_manager_.reset(); });
 }
 
@@ -2963,6 +2957,56 @@ TEST_F(StreamCacheResourceTest, PollAllocatorLoadCompletesOnlyAfterTransfersSett
     ASSERT_TRUE(status.has_value());
     EXPECT_TRUE(status->ok());
     EXPECT_EQ(resource.allocator_load_context_, nullptr);
+}
+
+TEST_F(StreamCacheResourceTest, ReleaseResourceRetryAfterBatchZeroClearedStillFreesRemainingBatches) {
+    prepareHybridResource(/*reuse_cache=*/false, RoleType::PDFUSION);
+    const size_t initial_free_blocks = cache_manager_->freeBlocksNum();
+    auto&        resource            = stream_->streamCacheResource();
+    const auto&  tags                = cache_manager_->cacheConfig().groupTags();
+    ASSERT_EQ(tags.size(), 2u);
+    const auto& pools = cache_manager_->coordinator_manager_->groupBlockPools();
+    ASSERT_EQ(pools.size(), 2u);
+
+    auto batch_res = resource.batch_kv_cache_resource_;
+    batch_res->resetBatchSize(2);
+    batch_res->initGroups(cache_manager_->cacheConfig().topologyPtr());
+    auto alloc_one = [](const DeviceBlockPoolPtr& pool) {
+        auto blk = pool->malloc();
+        RTP_LLM_CHECK(blk.has_value());
+        pool->incRef(*blk, DeviceBlockRefType::REQUEST);
+        return *blk;
+    };
+    const auto b0_g0 = alloc_one(pools[0]);
+    const auto b0_g1 = alloc_one(pools[1]);
+    const auto b1_g0 = alloc_one(pools[0]);
+    const auto b1_g1 = alloc_one(pools[1]);
+    batch_res->setBatchBlocks(0, tags[0], {b0_g0});
+    batch_res->setBatchBlocks(0, tags[1], {b0_g1});
+    batch_res->setBatchBlocks(1, tags[0], {b1_g0});
+    batch_res->setBatchBlocks(1, tags[1], {b1_g1});
+
+    // Simulate failure on batch 1 group 1 after batch 0 and batch 1 group 0 succeed.
+    pools[1]->incRef(b1_g1, DeviceBlockRefType::PD_CONNECTOR);
+    pools[1]->decRef(b1_g1, DeviceBlockRefType::REQUEST);
+
+    EXPECT_ANY_THROW(stream_->releaseResource());
+    EXPECT_EQ(resource.curBlocksNum(), 0);
+    EXPECT_TRUE(batch_res->hasAnyBlocks());
+    EXPECT_FALSE(resource.isResourceReleased());
+    EXPECT_EQ(pools[0]->referencedBlocksNum(), 0u);
+    EXPECT_EQ(pools[1]->referencedBlocksNum(), 0u);
+    EXPECT_EQ(pools[1]->referencedBlocksNum(DeviceBlockRefType::PD_CONNECTOR), 1u);
+
+    pools[1]->incRef(b1_g1, DeviceBlockRefType::REQUEST);
+    pools[1]->decRef(b1_g1, DeviceBlockRefType::PD_CONNECTOR);
+
+    EXPECT_NO_THROW(stream_->releaseResource());
+    EXPECT_FALSE(batch_res->hasAnyBlocks());
+    EXPECT_TRUE(resource.isResourceReleased());
+    EXPECT_EQ(cache_manager_->freeBlocksNum(), initial_free_blocks);
+    EXPECT_EQ(pools[0]->referencedBlocksNum(), 0u);
+    EXPECT_EQ(pools[1]->referencedBlocksNum(), 0u);
 }
 
 }  // namespace rtp_llm

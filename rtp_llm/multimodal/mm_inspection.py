@@ -294,6 +294,70 @@ class MMInspectionCoordinator:
                 self._greennet_loop_thread = thread
         return self._greennet_loop
 
+    def uploads_enabled(self):
+        return self._greennet_provider.uploads_enabled()
+
+    def begin_embedding_upload(
+        self,
+        work_items,
+        mm_inputs,
+        request_id,
+        external_id,
+        deadline,
+        urls,
+        first_index,
+    ):
+        # Snapshot just the original inputs and native futures. The log callback
+        # must not keep work items, GPU tensors or embedding cache entries alive.
+        pending = []
+        for item in work_items:
+            download = item.source_download
+            for local_index in range(len(item.mm_inputs)):
+                pos = len(pending)
+                media = mm_inputs[pos]
+                index = vit_media.input_index(media, first_index + pos)
+                job = download.jobs[local_index] if download is not None else None
+                pending.append(
+                    (pos, index, media, job, download.v41 if download else False)
+                )
+
+        async def upload_one(pos, index, media, job, v41):
+            try:
+                # Upload timeout/cancellation must not cancel inference's download.
+                raw = (
+                    image_result(
+                        await asyncio.shield(asyncio.wrap_future(job)), v41=v41
+                    )
+                    if job is not None
+                    else None
+                )
+                url = await self._greennet_provider.upload_media(
+                    external_id or str(request_id), index, media, raw, deadline
+                )
+                if urls is not None and url:
+                    urls[pos] = url
+            except Exception:
+                logging.warning(
+                    "Media OSS upload failed for request %s input %s",
+                    request_id,
+                    index,
+                    exc_info=True,
+                )
+
+        async def upload():
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *(upload_one(*args) for args in pending), return_exceptions=True
+                    ),
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+            except asyncio.TimeoutError:
+                logging.warning("Media OSS upload timed out for request %s", request_id)
+
+        loop = self._ensure_greennet_loop()
+        return asyncio.run_coroutine_threadsafe(upload(), loop)
+
     @vit_media.inspection
     def _begin_greennet(
         self,
@@ -338,6 +402,8 @@ class MMInspectionCoordinator:
             ),
             model_name=(inspection_fields.get() or {}).get("model", ""),
             inspection_headers=inspection_fields.get() or {},
+            upload_for_embedding=worker_sources
+            and self._greennet_provider.uploads_enabled(),
             user_id=user_id,
             service_name=service_name,
             greennet_passed=(
@@ -507,6 +573,30 @@ class MMInspectionCoordinator:
                             cached.greennet_passed
                             and not self._request_scoped_inspection()
                         ):
+                            if getattr(request, "upload_for_embedding", False):
+                                upload_request = cached_request or request
+                                for media, index in zip(
+                                    cached_inputs,
+                                    upload_request.upload_indices,
+                                    strict=True,
+                                ):
+                                    try:
+                                        url = (
+                                            await self._greennet_provider.upload_media(
+                                                request.id, index, media, None, deadline
+                                            )
+                                        )
+                                    except Exception:
+                                        logging.warning(
+                                            "OSS upload failed for an approved cache entry",
+                                            exc_info=True,
+                                        )
+                                        continue
+                                    callback = getattr(
+                                        upload_request, "on_image_upload", None
+                                    )
+                                    if callback is not None and url:
+                                        callback(index, url)
                             continue
                         if not cached_inputs:
                             raise RuntimeError(

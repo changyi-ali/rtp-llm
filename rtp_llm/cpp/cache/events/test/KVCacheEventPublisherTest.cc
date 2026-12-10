@@ -436,20 +436,22 @@ TEST(KVCacheEventPublisherTest, ControlOnlyReregistersWithoutSnapshotProvider) {
     }
 }
 
-TEST(KVCacheEventPublisherTest, ControlOnlyRejectsInvalidOrMismatchedRegistration) {
+TEST(KVCacheEventPublisherTest, RejectsInvalidOrMismatchedBackendRegistration) {
     KVCacheEventPublisherConfig config;
-    config.publish_cache_events = false;
     for (const auto* request : {"broken", "{}",
          R"({"instance_id":"other","instance_group":"test_group","location_spec_infos":[{"name":"s"}]})",
          R"({"instance_id":"test_instance","instance_group":"other","location_spec_infos":[{"name":"s"}]})",
          R"({"instance_id":"test_instance","instance_group":"test_group","location_spec_infos":[]})"}) {
-        auto context = makeControlContext();
+        auto context = makeContext();
         context.register_instance_request = request;
-        auto reporter = std::make_shared<RecordingReporter>();
-        KVCMPublisher publisher(config, context, {}, reporter);
-        EXPECT_FALSE(publisher.start()) << request;
-        publisher.stop();
-        EXPECT_TRUE(reporter->requests().empty());
+        for (bool publish : {false, true}) {
+            config.publish_cache_events = publish;
+            auto reporter = std::make_shared<RecordingReporter>();
+            KVCMPublisher publisher(config, context, [] { return KVCacheSnapshot{}; }, reporter);
+            EXPECT_FALSE(publisher.start()) << request;
+            publisher.stop();
+            EXPECT_TRUE(reporter->requests().empty());
+        }
     }
 }
 

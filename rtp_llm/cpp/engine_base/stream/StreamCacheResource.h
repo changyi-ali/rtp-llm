@@ -53,6 +53,7 @@ public:
     }
     bool                        asyncLoadCache();
     bool                        loadCacheDone();
+    bool                        hasDeferredKvAllocation() const;
     // Register one scheduler wakeup per allocator load without owning its lifetime.
     std::shared_ptr<AsyncContext> takeLoadCompletionContext();
 
@@ -70,7 +71,6 @@ public:
     void reportMallocRetry() const;
     bool isContextStream() const;
 
-    void publishCompletedDecode(size_t computed_end);
     // Called only after final Prefill forward and token/processor validation,
     // under the stream mutex, before handoff or output publication.
     void completePrefill();

@@ -224,6 +224,8 @@ public:
     int64_t canrun_to_running_us     = 0;
     int64_t loading_cache_latency_us = 0;
     int64_t load_done_to_running_us  = 0;
+    int64_t prefill_ready_to_candidate_us = -1;
+    int64_t prefill_candidate_to_claim_us = -1;
     int64_t pause_latency_us         = 0;
     int64_t iterate_count            = 0;
     int64_t reuse_length             = 0;
@@ -260,6 +262,8 @@ public:
     kmonitor::MutableMetric* canrun_to_running_us_metric     = nullptr;
     kmonitor::MutableMetric* loading_cache_latency_us_metric = nullptr;
     kmonitor::MutableMetric* load_done_to_running_us_metric  = nullptr;
+    kmonitor::MutableMetric* prefill_ready_to_candidate_us_metric = nullptr;
+    kmonitor::MutableMetric* prefill_candidate_to_claim_us_metric = nullptr;
     kmonitor::MutableMetric* pause_latency_us_metric         = nullptr;
     kmonitor::MutableMetric* iterate_count_metric            = nullptr;
     kmonitor::MutableMetric* reuse_length_metric             = nullptr;
@@ -333,9 +337,14 @@ public:
     int64_t admitted_context_token_size = 0;
     int64_t waiting_oldest_age_us       = 0;
     int64_t group_fallback_count        = 0;
+    int64_t prefill_ready_stream_size   = 0;
+    int64_t prefill_queued_stream_size  = 0;
+    bool    prefill_pipeline           = false;
     bool    report_queues               = true;
     bool    report_admission            = true;
 };
+
+struct RtpLLMPrefillClaimFilteredMetricsCollector {};
 
 class RtpLLMSchedulerCacheStallMetricsCollector final {
 public:
@@ -347,6 +356,7 @@ public:
     bool init(kmonitor::MetricsGroupManager* manager) override;
     void report(const kmonitor::MetricsTags* tags, RtpLLMSchedulerMetricsCollector* collector);
     void report(const kmonitor::MetricsTags* tags, RtpLLMSchedulerCacheStallMetricsCollector* collector);
+    void report(const kmonitor::MetricsTags* tags, RtpLLMPrefillClaimFilteredMetricsCollector* collector);
 
 public:
     kmonitor::MutableMetric* wait_stream_size_metric             = nullptr;
@@ -358,6 +368,9 @@ public:
     kmonitor::MutableMetric* admitted_context_batch_size_metric  = nullptr;
     kmonitor::MutableMetric* admitted_context_token_size_metric  = nullptr;
     kmonitor::MutableMetric* waiting_oldest_age_us_metric        = nullptr;
+    kmonitor::MutableMetric* prefill_ready_stream_size_metric    = nullptr;
+    kmonitor::MutableMetric* prefill_queued_stream_size_metric   = nullptr;
+    kmonitor::MutableMetric* prefill_claim_filtered_total_metric  = nullptr;
     kmonitor::MutableMetric* group_fallback_acc_metric           = nullptr;
     kmonitor::MutableMetric* cache_exposed_wait_us_metric        = nullptr;
     kmonitor::MutableMetric* cache_exposed_wait_event_acc_metric = nullptr;
@@ -1534,6 +1547,12 @@ private:
     AUTIL_LOG_DECLARE();
 };
 
+struct DSparkNgramTailTokenCounts {
+    int64_t selected  = 0;
+    int64_t attempted = 0;
+    int64_t accepted  = 0;
+};
+
 class RtpLLMSpeculativeEngineMetricsCollector final {
 public:
     int64_t step_latency_us                = 0;
@@ -1548,6 +1567,12 @@ public:
     // -1 excludes other paths; zero means this batch did not wait at that join.
     int64_t main_thread_wait_bookkeeping_us = -1;
     int64_t main_thread_wait_spec_verify_us = -1;
+    // Real request rows at ngram lookup in this decode round. Pending includes seed-stream catch-up.
+    // A negative ready count omits rounds with no eligible requests, including zero-budget and all-fake batches.
+    int64_t ngram_ready_rows         = -1;
+    int64_t ngram_pending_rows       = 0;
+    int64_t ngram_max_pending_rounds = 0;
+    int64_t ngram_missing_lease_rows = 0;
     // Current decode decision; zero is a valid anchor-only verification budget.
     double  verify_budget              = -1;
     int64_t decided_draft_token_num    = -1;
@@ -1556,6 +1581,8 @@ public:
     // count above. It may combine several ready rounds. -1 preserves legacy
     // callers that verify spec_steps drafts per stream.
     int64_t total_verify_draft_token_num = -1;
+    // Eligible tail positions from completed rounds, after verification caps.
+    std::optional<DSparkNgramTailTokenCounts> ngram_tail_tokens;
 };
 
 class RtpLLMSpeculativeEngineMetrics: public kmonitor::MetricsGroup {
@@ -1570,12 +1597,19 @@ public:
     kmonitor::MutableMetric* speculative_sampler_latency_us_metric  = nullptr;
     kmonitor::MutableMetric* main_thread_wait_bookkeeping_us_metric = nullptr;
     kmonitor::MutableMetric* main_thread_wait_spec_verify_us_metric = nullptr;
+    kmonitor::MutableMetric* ngram_ready_rows_metric                = nullptr;
+    kmonitor::MutableMetric* ngram_pending_rows_metric              = nullptr;
+    kmonitor::MutableMetric* ngram_max_pending_rounds_metric        = nullptr;
+    kmonitor::MutableMetric* ngram_missing_lease_rows_metric        = nullptr;
     kmonitor::MutableMetric* total_propose_token_num_metric         = nullptr;
     kmonitor::MutableMetric* total_accepted_token_num_metric        = nullptr;
     kmonitor::MutableMetric* sp_avg_accept_token_num_metric         = nullptr;
     kmonitor::MutableMetric* sp_avg_accept_rate_metric              = nullptr;
     kmonitor::MutableMetric* sp_avg_fix_accept_rate_metric          = nullptr;
     kmonitor::MutableMetric* sp_estimate_tpot_us_metric             = nullptr;
+    kmonitor::MutableMetric* ngram_tail_selected_tokens_metric      = nullptr;
+    kmonitor::MutableMetric* ngram_tail_attempted_tokens_metric     = nullptr;
+    kmonitor::MutableMetric* ngram_tail_accepted_tokens_metric      = nullptr;
     kmonitor::MutableMetric* verify_budget_metric                   = nullptr;
     kmonitor::MutableMetric* decided_draft_token_num_metric         = nullptr;
     kmonitor::MutableMetric* total_verify_draft_token_num_metric    = nullptr;

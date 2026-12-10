@@ -226,11 +226,6 @@ public:
     // Returns admission only, not the I/O result; never waits for completion.
     // Retained source pins live through payload completion and publication.
     bool write(StorageWriteTask task);
-    // Optional EOS publication. Non-supporting backends keep their original
-    // behavior; admission is not a successful remote commit.
-    virtual bool captureCompletedDecode(const BatchKVCacheResource&, size_t, bool = true) {
-        return false;
-    }
     // A rejected submission does not invoke prepare_source. After admission
     // a canceled/expired job may discard it without calling it.
     using DecodePublicationPrepare = std::function<std::shared_ptr<const BatchKVCacheResource>()>;

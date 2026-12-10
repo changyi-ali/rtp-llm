@@ -189,7 +189,7 @@ struct KVCacheConfig {
     int64_t disk_cache_evict_timeout_ms                     = -1;
     int64_t disk_cache_evict_max_pending_bytes              = 100 * 1024 * 1024;
     int64_t disk_cache_staging_block_count                  = 128;
-    int64_t memory_cache_max_descriptors_per_transfer_batch = 32;
+    int64_t memory_cache_max_descriptors_per_transfer_batch = 64;
     // Prefer WorkLoop for supported final layouts; legal legacy layouts fall back at creation.
     std::string btc_device_copy_backend   = "auto";
     bool btc_transfer_engine_async = true;
@@ -429,7 +429,7 @@ struct SpeculativeExecutionConfig {
     // accepts fractional averages; adaptive uses an integral cold-start budget.
     // The -1 sentinel requests the full gamma width.
     double sp_dspark_verify_budget = -1.0;
-    // Derived at engine startup for fractional fixed budgets. Index B stores the draft rows for B requests.
+    // Index B stores the exact live draft count for fractional budgets and fixed-budget ngram extension.
     std::vector<int64_t> sp_dspark_draft_rows_by_batch;
     // dense preserves the legacy physical width; packed computes only each
     // selected prefix and its anchor in DeepSeek V4.1 decode.
@@ -437,6 +437,18 @@ struct SpeculativeExecutionConfig {
     // fixed uses the configured budget; adaptive chooses it from historical
     // confidence and measured GPU round times before sampling the next round.
     std::string sp_dspark_verify_budget_mode = "fixed";
+    std::string sp_rejection_sample_method   = "standard";
+    // Bounds for n-gram proposal storage and the fused bounded-prefix planner.
+    static constexpr int kNgramMaxDecodeBatch = 256;
+    static constexpr int kNgramMaxVerifyWidth = 16;
+
+    std::string          sp_dspark_ngram_mode               = "off";
+    std::string          sp_dspark_ngram_branch_policy      = "prefix";
+    double               sp_dspark_ngram_low_conf_threshold = 0.5;
+    // Zero selects the neural width when off and eight candidates for tail extension.
+    int64_t     sp_dspark_verify_max_draft_tokens = 0;
+    bool        dsparkNgramEnabled() const;
+    int64_t     verifyDraftWidth() const;
     std::string to_string() const;
     size_t      speculativeReserveStep() const;
 

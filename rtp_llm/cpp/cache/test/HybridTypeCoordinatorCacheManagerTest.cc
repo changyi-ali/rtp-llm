@@ -2767,6 +2767,257 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, FreshReusePeakCoversThreeBoundaryD
     EXPECT_EQ(allocator->freeBlocksNum(), 1);
 }
 
+TEST_F(HybridTypeCoordinatorCacheManagerTest, PeakEstimateSaturatesAcrossMultipleSwaGroupsAndBatchScaling) {
+    auto topology = makeTestCacheTopology(/*group_num=*/2,
+                                          /*layer_num=*/2,
+                                          {{0}, {1}},
+                                          /*kernel_blocks_per_kv_block=*/1,
+                                          {CacheGroupType::SWA, CacheGroupType::SWA});
+    auto groups   = topology->groups();
+    ASSERT_EQ(groups.size(), 2u);
+    for (auto& group : groups) {
+        group.policy.enable_prefix_reuse = false;
+        group.policy.sliding_window_size = 1;
+        group.policy.active_tail_blocks  = 2;
+        group.block_num                  = 6;
+    }
+    CacheConfig config;
+    config.dtype              = rtp_llm::DataType::TYPE_FP16;
+    config.layer_num          = 2;
+    config.seq_size_per_block = 1;
+    config.setTopology(std::move(groups), topology->layers());
+
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    ASSERT_TRUE(allocator->init());
+
+    auto fresh_res = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{});
+    EXPECT_EQ(allocator->estimateBatchPeakNeedBlocks(fresh_res,
+                                                     /*seq_len=*/2,
+                                                     /*common_seq_len=*/2,
+                                                     /*remaining_tokens=*/1,
+                                                     /*reserve_step=*/2147483646,
+                                                     /*enable_reuse_cache=*/false,
+                                                     /*target_batch_size=*/2),
+              std::numeric_limits<int>::max());
+    // Fresh batch with remaining_tokens=0 and INT_MAX batch width must also saturate cleanly.
+    EXPECT_EQ(allocator->estimateBatchPeakNeedBlocks(fresh_res,
+                                                     /*seq_len=*/2,
+                                                     /*common_seq_len=*/0,
+                                                     /*remaining_tokens=*/0,
+                                                     /*reserve_step=*/0,
+                                                     /*enable_reuse_cache=*/false,
+                                                     /*target_batch_size=*/std::numeric_limits<int>::max()),
+              std::numeric_limits<int>::max());
+
+    auto init_res  = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{});
+    auto token_ids = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/2, /*seq_size_per_block=*/1);
+    MallocInfo info{init_res, token_ids};
+    info.enable_cache_lookup          = false;
+    info.reuse_cache                  = false;
+    info.enable_remove_skipped_blocks = false;
+    ASSERT_TRUE(allocator->malloc(info).success);
+    ASSERT_GT(init_res->curBlocksNum(), 0);
+
+    EXPECT_EQ(allocator->estimateBatchPeakNeedBlocks(init_res,
+                                                     /*seq_len=*/2,
+                                                     /*common_seq_len=*/2,
+                                                     /*remaining_tokens=*/1,
+                                                     /*reserve_step=*/2147483646,
+                                                     /*enable_reuse_cache=*/false,
+                                                     /*target_batch_size=*/2),
+              std::numeric_limits<int>::max());
+    EXPECT_EQ(allocator->singleBatchNeedBlocks(init_res, /*seq_len=*/2, /*reserve_step=*/2147483646),
+              std::numeric_limits<int>::max());
+}
+
+TEST_F(HybridTypeCoordinatorCacheManagerTest, MixedFullAndSwaAsyncHorizonAndExtremeReserve) {
+    {
+        auto topology = makeTestCacheTopology(/*group_num=*/2,
+                                              /*layer_num=*/2,
+                                              {{0}, {1}},
+                                              /*kernel_blocks_per_kv_block=*/256,
+                                              {CacheGroupType::FULL, CacheGroupType::SWA});
+        auto groups   = topology->groups();
+        ASSERT_EQ(groups.size(), 2u);
+        ASSERT_EQ(groups[0].seqSizePerBlock(), 256u);
+        ASSERT_EQ(groups[1].seqSizePerBlock(), 256u);
+        groups[0].policy.enable_prefix_reuse = false;
+        groups[0].block_num                  = 8;
+        groups[1].policy.enable_prefix_reuse = false;
+        groups[1].policy.sliding_window_size = 128;
+        groups[1].policy.active_tail_blocks  = 2;
+        groups[1].block_num                  = 8;
+
+        CacheConfig config;
+        config.dtype              = rtp_llm::DataType::TYPE_FP16;
+        config.layer_num          = 2;
+        config.seq_size_per_block = 256;
+        config.setTopology(std::move(groups), topology->layers());
+
+        auto sync_allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(
+            config, AllocationType::DEVICE, nullptr, 0, RoleType::DECODE, /*swa_max_mtp_advance=*/0);
+        auto async_allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(
+            config, AllocationType::DEVICE, nullptr, 0, RoleType::DECODE, /*swa_max_mtp_advance=*/4);
+        ASSERT_TRUE(sync_allocator->init());
+        ASSERT_TRUE(async_allocator->init());
+
+        auto fresh_res = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{});
+        EXPECT_EQ(sync_allocator->estimatePeakNeedBlocks(fresh_res->cacheResource(0),
+                                                         /*seq_len=*/501,
+                                                         /*remaining_tokens=*/2,
+                                                         /*reserve_step=*/9,
+                                                         /*enable_reuse_cache=*/false),
+                  4);
+        EXPECT_EQ(async_allocator->estimatePeakNeedBlocks(fresh_res->cacheResource(0),
+                                                          /*seq_len=*/501,
+                                                          /*remaining_tokens=*/2,
+                                                          /*reserve_step=*/9,
+                                                          /*enable_reuse_cache=*/false),
+                  6);
+        EXPECT_EQ(sync_allocator->estimateInitialBatchPeakNeedBlocks(
+                      /*seq_len=*/501,
+                      /*common_seq_len=*/501,
+                      /*remaining_tokens=*/2,
+                      /*reserve_step=*/9,
+                      /*enable_reuse_cache=*/false,
+                      /*target_batch_size=*/2),
+                  4);
+        EXPECT_EQ(async_allocator->estimateInitialBatchPeakNeedBlocks(
+                      /*seq_len=*/501,
+                      /*common_seq_len=*/501,
+                      /*remaining_tokens=*/2,
+                      /*reserve_step=*/9,
+                      /*enable_reuse_cache=*/false,
+                      /*target_batch_size=*/2),
+                  8);
+
+        // At seq_len=493, one +8 margin reaches 512 (2 blocks) while double-counting would reach 520 (3 blocks).
+        EXPECT_EQ(sync_allocator->estimatePeakNeedBlocks(fresh_res->cacheResource(0),
+                                                         /*seq_len=*/493,
+                                                         /*remaining_tokens=*/2,
+                                                         /*reserve_step=*/9,
+                                                         /*enable_reuse_cache=*/false),
+                  4);
+        EXPECT_EQ(async_allocator->estimatePeakNeedBlocks(fresh_res->cacheResource(0),
+                                                          /*seq_len=*/493,
+                                                          /*remaining_tokens=*/2,
+                                                          /*reserve_step=*/9,
+                                                          /*enable_reuse_cache=*/false),
+                  4);
+
+        auto init_493_res    = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{});
+        auto init_493_tokens = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/493, /*seq_size_per_block=*/256);
+        MallocInfo info_493{init_493_res, init_493_tokens};
+        info_493.enable_cache_lookup          = false;
+        info_493.reuse_cache                  = false;
+        info_493.enable_remove_skipped_blocks = false;
+        ASSERT_TRUE(async_allocator->malloc(info_493).success);
+        ASSERT_EQ(init_493_res->curBlocksNum(), 2);
+        EXPECT_EQ(sync_allocator->estimatePeakNeedBlocks(init_493_res->cacheResource(0),
+                                                         /*seq_len=*/493,
+                                                         /*remaining_tokens=*/2,
+                                                         /*reserve_step=*/9,
+                                                         /*enable_reuse_cache=*/false),
+                  0);
+        EXPECT_EQ(async_allocator->estimatePeakNeedBlocks(init_493_res->cacheResource(0),
+                                                          /*seq_len=*/493,
+                                                          /*remaining_tokens=*/2,
+                                                          /*reserve_step=*/9,
+                                                          /*enable_reuse_cache=*/false),
+                  0);
+
+        auto init_res  = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{});
+        auto token_ids = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/501, /*seq_size_per_block=*/256);
+        MallocInfo info{init_res, token_ids};
+        info.enable_cache_lookup          = false;
+        info.reuse_cache                  = false;
+        info.enable_remove_skipped_blocks = false;
+        ASSERT_TRUE(async_allocator->malloc(info).success);
+        ASSERT_EQ(init_res->curBlocksNum(), 2);
+        ASSERT_EQ(init_res->blocksNum(0, "group0"), 2);
+        ASSERT_EQ(init_res->blocksNum(0, "group1"), 2);
+
+        EXPECT_EQ(sync_allocator->estimatePeakNeedBlocks(init_res->cacheResource(0),
+                                                         /*seq_len=*/501,
+                                                         /*remaining_tokens=*/2,
+                                                         /*reserve_step=*/9,
+                                                         /*enable_reuse_cache=*/false),
+                  0);
+        EXPECT_EQ(async_allocator->estimatePeakNeedBlocks(init_res->cacheResource(0),
+                                                          /*seq_len=*/501,
+                                                          /*remaining_tokens=*/2,
+                                                          /*reserve_step=*/9,
+                                                          /*enable_reuse_cache=*/false),
+                  2);
+    }
+
+    {
+        auto topology = makeTestCacheTopology(/*group_num=*/2,
+                                              /*layer_num=*/2,
+                                              {{0}, {1}},
+                                              /*kernel_blocks_per_kv_block=*/2,
+                                              {CacheGroupType::FULL, CacheGroupType::SWA});
+        auto groups   = topology->groups();
+        ASSERT_EQ(groups.size(), 2u);
+        ASSERT_EQ(groups[0].seqSizePerBlock(), 2u);
+        ASSERT_EQ(groups[1].seqSizePerBlock(), 2u);
+        groups[0].policy.enable_prefix_reuse = false;
+        groups[0].block_num                  = 6;
+        groups[1].policy.enable_prefix_reuse = false;
+        groups[1].policy.sliding_window_size = 2;
+        groups[1].policy.active_tail_blocks  = 2;
+        groups[1].block_num                  = 6;
+
+        CacheConfig config;
+        config.dtype              = rtp_llm::DataType::TYPE_FP16;
+        config.layer_num          = 2;
+        config.seq_size_per_block = 2;
+        config.setTopology(std::move(groups), topology->layers());
+
+        auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(
+            config, AllocationType::DEVICE, nullptr, 0, RoleType::DECODE, /*swa_max_mtp_advance=*/0);
+        ASSERT_TRUE(allocator->init());
+
+        auto init_res  = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{});
+        auto token_ids = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/2, /*seq_size_per_block=*/2);
+        MallocInfo info{init_res, token_ids};
+        info.enable_cache_lookup          = false;
+        info.reuse_cache                  = false;
+        info.enable_remove_skipped_blocks = false;
+        ASSERT_TRUE(allocator->malloc(info).success);
+        ASSERT_EQ(init_res->curBlocksNum(), 1);
+        ASSERT_EQ(init_res->blocksNum(0, "group0"), 1);
+        ASSERT_EQ(init_res->blocksNum(0, "group1"), 1);
+
+        EXPECT_EQ(allocator->singleBatchNeedBlocks(init_res, /*seq_len=*/2, /*reserve_step=*/2147483646),
+                  2147483646);
+        EXPECT_EQ(allocator->estimateBatchPeakNeedBlocks(init_res,
+                                                         /*seq_len=*/2,
+                                                         /*common_seq_len=*/2,
+                                                         /*remaining_tokens=*/1,
+                                                         /*reserve_step=*/2147483646,
+                                                         /*enable_reuse_cache=*/false,
+                                                         /*target_batch_size=*/2),
+                  std::numeric_limits<int>::max());
+
+        // Extreme initial batch admission (batch=3, FULL extra_blocks=1073741823) overflows signed int (1 + 3*1073741823
+        // = 3221225470) and must permanently reject without wrapping planned_blocks.
+        auto extreme_res    = makeBatchResource(/*batch_size=*/3, config, CacheKeysType{});
+        auto extreme_tokens = makeCompleteTokenIds(/*batch_size=*/3, /*seq_length=*/2, /*seq_size_per_block=*/2);
+        extreme_tokens->setReserveStep(2147483646);
+        MallocInfo extreme_info{extreme_res, extreme_tokens};
+        extreme_info.enable_cache_lookup          = false;
+        extreme_info.reuse_cache                  = false;
+        extreme_info.enable_remove_skipped_blocks = false;
+        EXPECT_EQ(allocator->preparedReserveStatusForTest(
+                      extreme_info, /*reserve_blocks=*/0, {{}, {}}, /*has_load_context=*/true),
+                  MallocStatus::PERMANENT_RESOURCE_EXHAUSTED);
+        const auto extreme_result = allocator->malloc(extreme_info);
+        EXPECT_FALSE(extreme_result.success);
+        EXPECT_EQ(extreme_result.status, MallocStatus::PERMANENT_RESOURCE_EXHAUSTED);
+    }
+}
+
 }  // namespace test
 }  // namespace rtp_llm
 

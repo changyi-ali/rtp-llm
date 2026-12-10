@@ -22,6 +22,8 @@
 
 namespace rtp_llm {
 
+struct DSparkNgramPool;
+
 class NormalEngine: public EngineBase {
 public:
     NormalEngine(const EngineInitParams&                       params,
@@ -33,6 +35,7 @@ public:
     std::shared_ptr<GenerateStream> enqueue(const std::shared_ptr<GenerateInput>& input) override;
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
          enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) override;
+    void                              stageDSparkNgramPrompt(const std::shared_ptr<GenerateStream>& stream) override;
     void enqueue(std::shared_ptr<GenerateStream>& stream) override;
     absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>& generate_input,
                                              preRunMode                            mode) override;
@@ -57,6 +60,7 @@ private:
     static std::optional<int64_t>   fractionalDSparkBatchLimit(const EngineInitParams& params);
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
+    bool                            prepareStreamForEnqueue(const GenerateStreamPtr& stream) const;
     std::shared_ptr<GenerateStream> createMinFakeStream(int32_t max_new_tokens);
     WarmUpResult                    warmUp(const EngineInitParams& params);
     WarmUpResult                    prefillWarmUp(const EngineInitParams& params);
@@ -81,7 +85,9 @@ private:
     static bool   shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size);
     void          mayAddFakeStream(std::list<GenerateStreamPtr>& streams);
 
-    void initExecutor(const EngineInitParams& params, std::unique_ptr<ProposeModelEngineInitParams>& propose_params);
+    void initExecutor(const EngineInitParams&                        params,
+                      std::unique_ptr<ProposeModelEngineInitParams>& propose_params,
+                      std::shared_ptr<DSparkNgramPool>               ngram_pool);
 
     bool isMTPEagle() override;
     bool isEagle() override;
@@ -90,7 +96,6 @@ private:
 private:
     FIFOScheduler*                                                     prefill_pipeline_scheduler_ = nullptr;
     autil::ThreadPtr                                                   prefill_scheduler_thread_;
-    autil::ThreadPtr                                                   prefill_load_thread_;
     std::atomic<int64_t>                                               previous_execution_release_us_{0};
     int64_t                                                            previous_executor_end_us_      = 0;
     int64_t                                                            pending_idle_us_               = -1;

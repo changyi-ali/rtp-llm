@@ -238,6 +238,8 @@ bool RtpLLMStreamMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(canrun_to_running_us_metric, "rtp_llm_stream_canrun_to_running_us");
     REGISTER_GAUGE_MUTABLE_METRIC(loading_cache_latency_us_metric, "rtp_llm_stream_loading_cache_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(load_done_to_running_us_metric, "rtp_llm_stream_load_done_to_running_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_ready_to_candidate_us_metric, "rtp_llm_prefill_ready_to_candidate_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_candidate_to_claim_us_metric, "rtp_llm_prefill_candidate_to_claim_us");
     REGISTER_GAUGE_MUTABLE_METRIC(pause_latency_us_metric, "rtp_llm_pause_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(iterate_count_metric, "rtp_llm_iterate_count");
     REGISTER_GAUGE_MUTABLE_METRIC(reuse_length_metric, "rtp_llm_reuse_length");
@@ -270,6 +272,10 @@ void RtpLLMStreamMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMStream
     REPORT_GAUGE(canrun_to_running_us);
     REPORT_GAUGE(loading_cache_latency_us);
     REPORT_GAUGE(load_done_to_running_us);
+    if (collector->prefill_ready_to_candidate_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(prefill_ready_to_candidate_us_metric, collector->prefill_ready_to_candidate_us);
+        RTP_REPORT_MUTABLE_METRIC(prefill_candidate_to_claim_us_metric, collector->prefill_candidate_to_claim_us);
+    }
     REPORT_GAUGE(pause_latency_us);
     REPORT_GAUGE(iterate_count);
     REPORT_GAUGE(reuse_length);
@@ -336,6 +342,12 @@ bool RtpLLMSchedulerMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(admitted_context_batch_size_metric, "rtp_llm_scheduler_admitted_context_batch_size");
     REGISTER_GAUGE_MUTABLE_METRIC(admitted_context_token_size_metric, "rtp_llm_scheduler_admitted_context_token_size");
     REGISTER_GAUGE_MUTABLE_METRIC(waiting_oldest_age_us_metric, "rtp_llm_scheduler_waiting_oldest_age_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_ready_stream_size_metric, "rtp_llm_prefill_ready_stream_size");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_queued_stream_size_metric, "rtp_llm_prefill_queued_stream_size");
+    REGISTER_MUTABLE_METRIC_BASE(prefill_claim_filtered_total_metric,
+                                 "rtp_llm_prefill_claim_filtered_total",
+                                 kmonitor::COUNTER,
+                                 kmonitor::NORMAL);
     REGISTER_MUTABLE_METRIC_BASE(
         group_fallback_acc_metric, "rtp_llm_scheduler_group_fallback_acc", kmonitor::COUNTER, kmonitor::NORMAL);
     REGISTER_GAUGE_MUTABLE_METRIC(cache_exposed_wait_us_metric, "rtp_llm_scheduler_cache_exposed_wait_us");
@@ -352,6 +364,13 @@ void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMSch
         RTP_REPORT_MUTABLE_METRIC(admitted_context_token_size_metric, collector->admitted_context_token_size);
     }
     if (collector->report_queues) {
+        if (collector->prefill_pipeline) {
+            auto pipeline_tags = tags ? *tags : kmonitor::MetricsTags{};
+            pipeline_tags.AddTag("scheduler_mode", "prefill_pipeline");
+            reportKmonMetric(prefill_ready_stream_size_metric, &pipeline_tags, collector->prefill_ready_stream_size);
+            reportKmonMetric(prefill_queued_stream_size_metric, &pipeline_tags, collector->prefill_queued_stream_size);
+        }
+        // Keep the existing series available to legacy dashboards in either scheduler mode.
         RTP_REPORT_MUTABLE_METRIC(wait_stream_size_metric, collector->wait_stream_size);
         RTP_REPORT_MUTABLE_METRIC(running_stream_size_metric, collector->running_stream_size);
         RTP_REPORT_MUTABLE_METRIC(remote_running_stream_size_metric, collector->remote_running_stream_size);
@@ -369,6 +388,10 @@ void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags*               t
                                     RtpLLMSchedulerCacheStallMetricsCollector* collector) {
     REPORT_MUTABLE_METRIC(cache_exposed_wait_us_metric, collector->cache_exposed_wait_us);
     REPORT_MUTABLE_METRIC(cache_exposed_wait_event_acc_metric, 1);
+}
+
+void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMPrefillClaimFilteredMetricsCollector*) {
+    RTP_REPORT_MUTABLE_QPS(prefill_claim_filtered_total_metric);
 }
 
 bool RtpLLMEngineMetrics::init(kmonitor::MetricsGroupManager* manager) {
@@ -556,12 +579,19 @@ bool RtpLLMSpeculativeEngineMetrics::init(kmonitor::MetricsGroupManager* manager
     REGISTER_GAUGE_MUTABLE_METRIC(propose_step_latency_us_metric, "rtp_llm_sp_propose_step_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(score_step_latency_us_metric, "rtp_llm_sp_score_step_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(speculative_sampler_latency_us_metric, "rtp_llm_sp_speculative_sampler_latency_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_ready_rows_metric, "rtp_llm_sp_ngram_ready_rows");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_pending_rows_metric, "rtp_llm_sp_ngram_pending_rows");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_max_pending_rounds_metric, "rtp_llm_sp_ngram_max_pending_rounds");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_missing_lease_rows_metric, "rtp_llm_sp_ngram_missing_lease_rows");
     REGISTER_GAUGE_MUTABLE_METRIC(total_propose_token_num_metric, "rtp_llm_sp_total_propose_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(total_accepted_token_num_metric, "rtp_llm_sp_total_accepted_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_accept_token_num_metric, "rtp_llm_sp_avg_accept_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_accept_rate_metric, "rtp_llm_sp_avg_accept_rate");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_fix_accept_rate_metric, "rtp_llm_sp_avg_fix_accept_rate");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_estimate_tpot_us_metric, "rtp_llm_sp_estimate_tpot_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_tail_selected_tokens_metric, "rtp_llm_sp_ngram_tail_selected_tokens");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_tail_attempted_tokens_metric, "rtp_llm_sp_ngram_tail_attempted_tokens");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_tail_accepted_tokens_metric, "rtp_llm_sp_ngram_tail_accepted_tokens");
     REGISTER_GAUGE_MUTABLE_METRIC(verify_budget_metric, "rtp_llm_sp_verify_budget");
     REGISTER_GAUGE_MUTABLE_METRIC(decided_draft_token_num_metric, "rtp_llm_sp_decided_draft_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(total_verify_draft_token_num_metric, "rtp_llm_sp_total_verify_draft_token_num");
@@ -580,6 +610,13 @@ void RtpLLMSpeculativeEngineMetrics::report(const kmonitor::MetricsTags*        
     RTP_REPORT_MUTABLE_METRIC(score_step_latency_us_metric, collector->score_step_latency_us);
     RTP_REPORT_MUTABLE_METRIC(speculative_sampler_latency_us_metric, collector->speculative_sampler_latency_us);
 
+    if (collector->ngram_ready_rows >= 0) {
+        REPORT_MUTABLE_METRIC(ngram_ready_rows_metric, collector->ngram_ready_rows);
+        REPORT_MUTABLE_METRIC(ngram_pending_rows_metric, collector->ngram_pending_rows);
+        REPORT_MUTABLE_METRIC(ngram_max_pending_rounds_metric, collector->ngram_max_pending_rounds);
+        REPORT_MUTABLE_METRIC(ngram_missing_lease_rows_metric, collector->ngram_missing_lease_rows);
+    }
+
     if (collector->main_thread_wait_bookkeeping_us >= 0) {
         REPORT_MUTABLE_METRIC(main_thread_wait_bookkeeping_us_metric, collector->main_thread_wait_bookkeeping_us);
     }
@@ -597,6 +634,11 @@ void RtpLLMSpeculativeEngineMetrics::report(const kmonitor::MetricsTags*        
         REPORT_MUTABLE_METRIC(acceptance_metrics_dropped_metric, collector->acceptance_metrics_dropped);
     }
 
+    if (collector->ngram_tail_tokens) {
+        REPORT_MUTABLE_METRIC(ngram_tail_selected_tokens_metric, collector->ngram_tail_tokens->selected);
+        REPORT_MUTABLE_METRIC(ngram_tail_attempted_tokens_metric, collector->ngram_tail_tokens->attempted);
+        REPORT_MUTABLE_METRIC(ngram_tail_accepted_tokens_metric, collector->ngram_tail_tokens->accepted);
+    }
     double verify_draft_token_num = static_cast<double>(collector->total_verify_draft_token_num);
     if (collector->total_verify_draft_token_num == -1) {
         verify_draft_token_num = static_cast<double>(collector->total_stream_num) * collector->spec_steps;

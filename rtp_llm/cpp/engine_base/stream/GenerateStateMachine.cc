@@ -21,7 +21,7 @@ bool asyncDebugEnabled() {
 // GenerateStateMachine method implementations
 // ============================================================================
 
-StreamState GenerateStateMachine::moveToNext() {
+StreamState GenerateStateMachine::moveToNext(bool prepare_prefill) {
     // Error 最高优先级，任何状态下直接终止
     if (events_.has(StreamEvents::Error)) {
         status.store(StreamState::FINISHED, std::memory_order_release);
@@ -31,10 +31,16 @@ StreamState GenerateStateMachine::moveToNext() {
 
     switch (status.load(std::memory_order_acquire)) {
         case StreamState::WAITING:
-            handleWaiting();
+            handleWaiting(prepare_prefill);
             break;
         case StreamState::LOADING_CACHE:
-            handleLoading();
+            handleLoading(prepare_prefill);
+            break;
+        case StreamState::READY:
+            if (events_.has(StreamEvents::GenerateDone)) {
+                status.store(StreamState::FINISHED, std::memory_order_release);
+                releaseResource();
+            }
             break;
         case StreamState::RUNNING:
             handleRunning();
@@ -53,8 +59,8 @@ StreamState GenerateStateMachine::moveToNext() {
     return status.load(std::memory_order_acquire);
 }
 
-void GenerateStateMachine::handleWaiting() {
-    if (!events_.has(StreamEvents::CanRun)) {
+void GenerateStateMachine::handleWaiting(bool prepare_prefill) {
+    if (!prepare_prefill && !events_.has(StreamEvents::CanRun)) {
         return;
     }
     // LoadInitiated 未设置时，必须先执行 initKVBlock 和 asyncLoadCache
@@ -72,6 +78,12 @@ void GenerateStateMachine::handleWaiting() {
                 stream_cache_resource_->reportMallocRetry();
                 return;
             }
+            if (prepare_prefill && absl::IsResourceExhausted(result)) {
+                const auto* stream = stream_cache_resource_->stream();
+                RTP_LLM_LOG_WARNING("Prefill KV capacity exceeded: request_id=%ld reason=%s",
+                                    stream ? stream->streamId() : -1L,
+                                    std::string(result.message()).c_str());
+            }
             error_info = ErrorInfo(ErrorCode::MALLOC_FAILED, "LACK MEM");
             status.store(StreamState::FINISHED, std::memory_order_release);
             releaseResource();
@@ -88,7 +100,7 @@ void GenerateStateMachine::handleWaiting() {
         } else if (stream_cache_resource_->resourceContext().role_type != RoleType::DECODE) {
             // Loading cache 失败或不需要loading，直接触发重计算
             // 当前decodeRpcServer会调用moveToNext，判断role type避免decodeRpcServer在enqueue前提早走到running状态
-            transitionToRunning();
+            finishPreparation(prepare_prefill);
         }
         if (stream_cache_resource_->resourceContext().role_type == RoleType::PREFILL) {
             // Keep P/D LOAD eligible across LOADING_CACHE -> WAITING once the
@@ -105,7 +117,7 @@ void GenerateStateMachine::handleWaiting() {
     // exactly like a decode stream.
     if (stream_cache_resource_->resourceContext().role_type == RoleType::PREFILL
         && stream_cache_resource_->isContextStream()) {
-        transitionToRunning();
+        finishPreparation(prepare_prefill);
         return;
     }
 
@@ -118,14 +130,18 @@ void GenerateStateMachine::handleWaiting() {
         releaseResource();
         return;
     }
-    transitionToRunning();
+    finishPreparation(prepare_prefill);
 }
 
-void GenerateStateMachine::handleLoading() {
+void GenerateStateMachine::handleLoading(bool prepare_prefill) {
     if (waiting_for_media_) {
         if (pollPrefillMedia()) {
             waiting_for_media_ = false;
-            status.store(StreamState::WAITING, std::memory_order_release);
+            if (prepare_prefill) {
+                finishPreparation(true);
+            } else {
+                status.store(StreamState::WAITING, std::memory_order_release);
+            }
         }
         return;
     }
@@ -134,7 +150,15 @@ void GenerateStateMachine::handleLoading() {
         if (stream != nullptr) {
             stream->recordLoadingCacheDoneTime();
         }
-        status.store(StreamState::WAITING, std::memory_order_release);
+        if (prepare_prefill && events_.has(StreamEvents::Error)) {
+            status.store(StreamState::FINISHED, std::memory_order_release);
+            releaseResource();
+        } else if (prepare_prefill && events_.has(StreamEvents::LoadInitiated)) {
+            finishPreparation(true);
+        } else {
+            // Legacy readmission, or an async Prefill retry blocked on capacity.
+            status.store(StreamState::WAITING, std::memory_order_release);
+        }
     }
 }
 
@@ -162,7 +186,7 @@ bool GenerateStateMachine::pollPrefillMedia() {
     return false;
 }
 
-void GenerateStateMachine::transitionToRunning() {
+void GenerateStateMachine::finishPreparation(bool prepare_prefill) {
     auto* stream = stream_cache_resource_->stream();
     if (stream)
         stream->recordKvReadyTime(currentTimeUs());
@@ -173,8 +197,28 @@ void GenerateStateMachine::transitionToRunning() {
         }
         return;
     }
+    if (prepare_prefill) {
+        RTP_LLM_CHECK(stream);
+        if (stream_cache_resource_->isResourceReleased()) {
+            reportEvent(StreamEvents::Error, ErrorCode::CANCELLED, "Prefill resources released before READY");
+            status.store(StreamState::FINISHED, std::memory_order_release);
+            releaseResource();
+            return;
+        }
+        stream->incPendingAsyncBookkeeping();
+    }
     if (stream)
-        stream->recordRunningTime();
+        stream->recordRunningTime();  // Historical KV-prepare latency boundary.
+    status.store(prepare_prefill ? StreamState::READY : StreamState::RUNNING, std::memory_order_release);
+}
+
+void GenerateStateMachine::claimPrefill() {
+    const auto  state  = getStatus();
+    const auto* stream = stream_cache_resource_->stream();
+    RTP_LLM_CHECK_WITH_INFO(state == StreamState::READY,
+                            "Prefill claim requires READY: request=%ld state=%s",
+                            stream ? stream->streamId() : -1L,
+                            StreamStateToString(state).c_str());
     status.store(StreamState::RUNNING, std::memory_order_release);
 }
 
@@ -270,8 +314,7 @@ void GenerateStateMachine::releaseResource() {
     // Bookkeeping, a submitting frame, or UNKNOWN GPU last use can still own
     // these pages. Share the public release path's guard, not just its count.
     GenerateStream* stream = stream_cache_resource_->stream();
-    if (stream != nullptr && stream->hasOutstandingResourceUseWithoutLock()) {
-        stream->markDeferredRelease();
+    if (stream != nullptr && stream->tryDeferReleaseWithoutLock()) {
         return;
     }
     stream_cache_resource_->releaseResource();

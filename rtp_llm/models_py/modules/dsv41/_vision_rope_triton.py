@@ -37,28 +37,28 @@ import triton.language as tl
 
 
 @triton.jit(do_not_specialize=["N"])
-def _vision_qk_rotary_kernel(QK, COS, SIN, OUT, N, ROW_STRIDE: tl.constexpr):
-    heads = tl.program_id(0) * 2 + tl.arange(0, 2)
-    rows = tl.program_id(1) * 8 + tl.arange(0, 8)
+def _vision_qk_rotary_allheads_kernel(
+    QK, COS, SIN, OUT, N, ROW_STRIDE: tl.constexpr, ROWS: tl.constexpr
+):
+    """Rotate all Q/K heads in a tile with one cosine/sine table load."""
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    heads = tl.arange(0, 32)
     dims = tl.arange(0, 32)
-    cos = tl.load(
-        COS + rows[:, None] * 32 + dims[None, :], rows[:, None] < N, other=1.0
-    )
-    sin = tl.load(
-        SIN + rows[:, None] * 32 + dims[None, :], rows[:, None] < N, other=0.0
-    )
+    rmask = rows[:, None] < N
+    cos = tl.load(COS + rows[:, None] * 32 + dims[None, :], rmask, other=1.0)
+    sin = tl.load(SIN + rows[:, None] * 32 + dims[None, :], rmask, other=0.0)
     offsets = (
-        heads[:, None, None] * 64
-        + rows[None, :, None] * ROW_STRIDE
+        heads[None, :, None] * 64
+        + rows[:, None, None] * ROW_STRIDE
         + dims[None, None, :]
     )
-    valid = rows[None, :, None] < N
+    valid = rmask[:, None, :]
     x0 = tl.load(QK + offsets, valid, other=0.0).to(tl.float32)
     x1 = tl.load(QK + offsets + 32, valid, other=0.0).to(tl.float32)
-    out0 = x0 * cos - x1 * sin
-    out1 = x0 * sin + x1 * cos
+    out0 = x0 * cos[:, None, :] - x1 * sin[:, None, :]
+    out1 = x0 * sin[:, None, :] + x1 * cos[:, None, :]
     out_offsets = (
-        heads[:, None, None] * 64 + rows[None, :, None] * 2048 + dims[None, None, :]
+        heads[None, :, None] * 64 + rows[:, None, None] * 2048 + dims[None, None, :]
     )
     tl.store(OUT + out_offsets, out0, valid)
     tl.store(OUT + out_offsets + 32, out1, valid)
@@ -96,7 +96,20 @@ def apply_vision_qk_rope(q, k, cos, sin):
     n = q.shape[0]
     qk = q.as_strided((n, 32, 64), (3072, 64, 1))
     output = torch.empty((n, 32, 64), dtype=q.dtype, device=q.device)
-    _vision_qk_rotary_kernel[(16, triton.cdiv(n, 8))](
-        qk, cos, sin, output, n, 3072, num_warps=1, enable_fp_fusion=False
-    )
+    # Limit the input span of each launch to fit the kernel's 32-bit offsets.
+    max_rows = 65535 * 8
+    for start in range(0, n, max_rows):
+        stop = min(n, start + max_rows)
+        rows = stop - start
+        _vision_qk_rotary_allheads_kernel[(triton.cdiv(rows, 4),)](
+            qk[start:stop],
+            cos[start:stop],
+            sin[start:stop],
+            output[start:stop],
+            rows,
+            3072,
+            4,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
     return output[:, :16], output[:, 16:]

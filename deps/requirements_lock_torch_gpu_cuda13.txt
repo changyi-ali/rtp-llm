@@ -619,8 +619,8 @@ decord==0.6.0 \
     --hash=sha256:9c20674964fb1490c677bd911d2023d2a09fec7a58a4bb0b7ddf1ccc269f107a \
     --hash=sha256:a0eb1258beade34dceb29d97856a7764d179db1b5182899b61874f3418a1abc8
     # via -r deps/requirements_base.txt
-deep-ep @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep-ep/deep_ep-2.1.0%2Ba56d615-cp310-cp310-linux_x86_64.whl \
-    --hash=sha256:76c04452cfbd8acf363ceeea1b59dc95b970fc945f86dec5b39bbb1b200dfcf0
+deep-ep @ https://search-ad.oss-cn-hangzhou-zmf-internal.aliyuncs.com/rtp-llm-deps/dsv41/deep-ep/nccl-2.32.6/bf6cda4372200f76ba311be7d14bee4b48efff9e75aa88c2bd874e9c0a8ebc96/deep_ep-2.1.0%2Ba56d615-3-cp310-cp310-linux_x86_64.whl \
+    --hash=sha256:bf6cda4372200f76ba311be7d14bee4b48efff9e75aa88c2bd874e9c0a8ebc96
     # via -r deps/requirements_torch_gpu_cuda13.txt
 distro==1.9.0 \
     --hash=sha256:2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed \
@@ -2017,9 +2017,9 @@ nvidia-ml-py==12.575.51 \
     # via
     #   flashinfer-python
     #   pynvml
-nvidia-nccl-cu13==2.30.4 \
-    --hash=sha256:534dbf3058cadb625f08ab0d17f1dffad3b961a2bfa360d66633fcf21be53f57 \
-    --hash=sha256:e99308a3a89fba78918d50886e81072a6c8b0b4199feb02c3903e63713a6525a
+nvidia-nccl-cu13==2.32.6 \
+    --hash=sha256:76e7aad00482092baf01e13e66f441d54c96b5cf1e3f143dee27db7f731d41ba \
+    --hash=sha256:ee63091d0c00f5a0419e04d7f59f6dd6ebd54b14931cb0f9e3a626b91243233d
     # via
     #   --override deps/requirements_cuda13_overrides.txt
     #   -r deps/requirements_torch_gpu_cuda13.txt

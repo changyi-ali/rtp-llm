@@ -629,6 +629,40 @@ TEST_F(NormalBatchStreamProcessorTest, PrefillRetainsHostMetadataWithDeviceInput
     }
 }
 
+TEST_F(NormalBatchStreamProcessorTest, DSparkTailReservesVerifyWidthAndPreservesCacheIdentity) {
+    SpeculativeExecutionConfig config;
+    config.type                      = SP_TYPE_DSPARK;
+    config.gen_num_per_cycle         = 5;
+    config.sp_dspark_confidence_mode = "bounded";
+    config.sp_dspark_verify_mode     = "packed";
+    config.sp_dspark_verify_budget   = 3.4;
+    auto cache_identity              = config.to_string();
+    EXPECT_EQ(config.speculativeReserveStep(), 15);
+    config.sp_dspark_ngram_mode = "tail_extend";
+    EXPECT_EQ(config.verifyDraftWidth(), 8);
+    EXPECT_EQ(config.speculativeReserveStep(), 24);
+    for (int width = 6; width <= 16; ++width) {
+        config.sp_dspark_verify_max_draft_tokens = width;
+        EXPECT_EQ(config.verifyDraftWidth(), width);
+        EXPECT_EQ(config.speculativeReserveStep(), 3 * width);
+    }
+    for (int width : {-1, 5, 17}) {
+        config.sp_dspark_verify_max_draft_tokens = width;
+        EXPECT_ANY_THROW((void)config.verifyDraftWidth());
+    }
+    config.sp_dspark_verify_max_draft_tokens = 7;
+    config.sp_dspark_ngram_mode          = "hybrid_both";
+    config.sp_dspark_ngram_branch_policy = "latest";
+    EXPECT_EQ(config.speculativeReserveStep(), 21);
+    EXPECT_EQ(config.to_string(), cache_identity);
+    config.sp_dspark_ngram_low_conf_threshold = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_ANY_THROW((void)config.verifyDraftWidth());
+    config.sp_dspark_ngram_mode = "tail_extend";
+    EXPECT_EQ(config.verifyDraftWidth(), 7);
+    config.sp_dspark_ngram_branch_policy = "unknown";
+    EXPECT_ANY_THROW((void)config.verifyDraftWidth());
+}
+
 TEST_F(NormalBatchStreamProcessorTest, testSpeculativeReserveStepFormula) {
     SpeculativeExecutionConfig config;
     config.type = SP_TYPE_NONE;

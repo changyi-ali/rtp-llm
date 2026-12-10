@@ -229,17 +229,15 @@ class V41VisionAttention(Attention):
         return super()._attention(q, k, v)
 
     def _apply_packed_rotary(self, q, k, cos, sin):
-        from .packed_rotary import apply_packed_vision_qk_rope
+        from rtp_llm.models_py.modules.dsv41._vision_rope_triton import (
+            apply_vision_qk_rope,
+        )
 
-        return apply_packed_vision_qk_rope(q, k, cos, sin)
+        return apply_vision_qk_rope(q, k, cos, sin)
 
     def _apply_rotary(self, q, k, cos, sin):
         if q.is_cuda and not torch.is_grad_enabled():
-            from rtp_llm.models_py.modules.dsv41._vision_rope_triton import (
-                apply_vision_qk_rope,
-            )
-
-            result = apply_vision_qk_rope(q, k, cos, sin)
+            result = self._apply_packed_rotary(q, k, cos, sin)
             if result is not None:
                 return result
         return super()._apply_rotary(q, k, cos, sin)
@@ -267,6 +265,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         graph_max_entries=4,
         graph_max_bytes=0,
         cache_reserved_bytes=2 * 1024**3,
+        gpu_shared=False,
     ):
         super().__init__()
         self.processor_config = V41ImageProcessorConfig.from_model_config(config)
@@ -315,6 +314,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             max_bytes=graph_max_bytes,
         )
         self.vision = ViT(config.vision_parameters(), attention_cls=V41VisionAttention)
+        self.vision.tune_dyn_cross = not gpu_shared
         self.aligner = Aligner(config.vision_parameters())
         hidden_size = config.text["hidden_size"]
         self.image_start = nn.Parameter(torch.empty(hidden_size))
@@ -347,6 +347,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                 graph_max_entries=graph_max_entries,
                 graph_max_bytes=graph_max_bytes,
                 cache_reserved_bytes=cache_reserved_bytes,
+                gpu_shared=gpu_shared,
             ),
         )
 
@@ -484,7 +485,10 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                     warmup_vision_fa4_varlen,
                 )
 
-                warmup_vision_fa4_varlen(self._device)
+                warmup_vision_fa4_varlen(
+                    self._device,
+                    tune_dyn_cross=self.vision.tune_dyn_cross,
+                )
             torch.cuda.current_stream().synchronize()
 
     def _resolve_resource_budget(self):
@@ -1501,6 +1505,9 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                         source_identity = ImageSourceIdentity.from_bytes(source)
                 try:
                     with Image.open(payload) as image:
+                        # Transparency is composited inside _rgb_tensor /
+                        # preprocess_image (image_convert.convert_image_mode);
+                        # both branches below consume PIL images directly.
                         config = media.mm_preprocess_config
                         grid_size = (
                             (config.width, config.height)
@@ -1708,22 +1715,33 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             return None
         groups = [self._image_group(data) for data in data_list]
         payload = []
+        resize_tables = {}
         output_tokens = 0
         for group in groups:
             items = []
             for image in group:
-                if not isinstance(image, (_DecodedImage, UploadedImage)):
-                    return None
-                rgb = image.rgb
-                if rgb.device.type != "cpu" or rgb.dtype != torch.uint8:
-                    return None
-                if image.resize_tables is not None:
-                    target = tuple(image.resize_tables.target_hw)
+                if isinstance(image, _RuntimeImage):
+                    patches = image.patches
+                    if patches.device.type != "cpu" or patches.dtype != torch.bfloat16:
+                        return None
+                    items.append((patches.flatten(1), (image.n_vit_h, image.n_vit_w)))
+                elif isinstance(image, (_DecodedImage, UploadedImage)):
+                    rgb = image.rgb
+                    if rgb.device.type != "cpu" or rgb.dtype != torch.uint8:
+                        return None
+                    tables = image.resize_tables
+                    if tables is not None:
+                        target = tables.target_hw
+                        resize_tables[(tables.source_hw, target, tables.patch_size)] = (
+                            tables
+                        )
+                    else:
+                        h, w = rgb.shape[:2]
+                        target = tuple(plan_image_grid(w, h, self.processor_config)[2:])
+                    items.append((rgb, target))
                 else:
-                    h, w = rgb.shape[:2]
-                    target = tuple(plan_image_grid(w, h, self.processor_config)[2:])
+                    return None
                 output_tokens += self.estimate_work(image).output_tokens
-                items.append((rgb, target))
             payload.append(items)
         try:
             with self._iso_start_lock:
@@ -1756,7 +1774,9 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                     self._isolated_executor = IsolatedVisionExecutor(spec)
                 executor = self._isolated_executor
             return executor.prepare(
-                payload, output_tokens * self.image_start.numel() * 2
+                payload,
+                output_tokens * self.image_start.numel() * 2,
+                resize_tables=resize_tables,
             )
         except Exception:
             self._executor_failure()

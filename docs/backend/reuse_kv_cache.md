@@ -41,8 +41,9 @@ contributes zero. Only Prefill and PD-fusion requests emit this metric.
 KVCM stores a one-byte phase tag per block location. A block wholly before the
 verified Prefill boundary gets `P`. A block completed by Decode gets `D`,
 including a block that crosses the boundary. For example, with four tokens per
-block and a ten-token prompt, a Decode write of three complete blocks carries
-`P, P, D`.
+block and a verified ten-token prompt, Prefill completes the first two blocks.
+When Decode reaches twelve tokens, it skips those two blocks and publishes the
+third with tag `D`. Without a verified handoff, the Decode write omits the tags.
 
 Prefill records the remote `D` keys it actually reused. At normal writeback,
 a single-replica Prefill worker includes those keys in `StartWrite` with tag

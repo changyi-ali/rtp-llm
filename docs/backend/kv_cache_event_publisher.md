@@ -11,7 +11,7 @@ Each component requires a complete, IDLE, non-detached DEVICE GroupSet.
 Deleting a component preserves the others. Duplicate puts and LRU touches do not produce events.
 
 For DeepSeek V4.1, `hca_kv`, `csa_kv`, and `indexer_kv` share one HBM spec `F` only when all three are eligible
-for publication and belong to the same FULL GroupSet. `hca_kv` represents that GroupSet for registration, ADD/DELETE,
+for publication and belong to the same FULL GroupSet. `hca_kv` represents that GroupSet for ADD/DELETE
 and snapshots; BTC still checks every member, so an incomplete or evicted GroupSet withdraws `F`. Otherwise these tags
 retain their individual `F0`/`F1`/`F2` specs. The legacy `global_kv_1`/`global_kv_2` pool tags remain supported with the
 same mapping. Other components keep their existing publication behavior.
@@ -42,12 +42,13 @@ pending signals coalesce. Snapshot failures and `retry_after_ms` do not block in
 Registration is preserved during throttling; missing instances/nodes and leader errors trigger re-registration.
 
 Events use `ST_EVENT_REPORT_L1P5`, medium `hbm`, and `event_report://host/hbm` URIs without size parameters; HBM spec
-registrations omit `size`. Spec names are `F` for the shared DeepSeek V4.1 FULL GroupSet, `F0`/`F1`/`F2` for its
+event-only registrations omit `size`. Spec names are `F` for the shared DeepSeek V4.1 FULL GroupSet, `F0`/`F1`/`F2` for its
 unmerged tags, and `rtp_llm_hbm_<block_tokens>_<tag>` for other eligible groups. Configure the L1P5 event storage on the
 server and add it to the Instance Group's `event_report_storage_candidates`.
 
-Instance registrations must match the published schema and token stride. The `F0`/`F1`/`F2` to `F` change is a schema
-change: rollout requires a new HBM Instance ID or an explicit migration of the existing registration and metadata.
+When the remote KVCM backend is initialized, the publisher uses its instance ID, group and complete registration
+request, with a new trace ID on each attempt. The manager must accept logical HBM names in ReportEvent alongside
+the registered physical layout. Event-only deployments register their HBM specs and event token stride directly.
 Runtime pool names retain the attention-type naming: `hca_kv`/`csa_kv`. Remote group names use `F` for all
 FULL KV, `FL` for FULL KV plus CSA state and SWA KV, and `L3`/`L4` for the individual state groups.
 Unmerged FULL groups use `F0`/`F1`/`F2` for HCA/CSA/indexer KV. This mapping also accepts the legacy
@@ -78,8 +79,8 @@ Arguments have equivalent upper-case environment variables.
 | `--kv_cache_event_publisher_type` | `none` | `none` or `kvcm` |
 | `--kv_cache_event_snapshot_interval_ms` | `600000` | positive capture interval in milliseconds |
 | `--kv_cache_event_manager_endpoint` | empty | explicit KVCM Meta HTTP endpoint; overrides discovery |
-| `--kv_cache_event_instance_group` | empty | group; falls back to `reco_instance_group` |
-| `--kv_cache_event_instance_id` | empty | stable deployment-level instance ID |
+| `--kv_cache_event_instance_group` | empty | event-only instance group; falls back to `reco_instance_group` |
+| `--kv_cache_event_instance_id` | empty | stable instance ID for event-only deployments |
 | `--kv_cache_event_host_ip_port` | empty (auto-derived) | stable endpoint; must be unique for every DP replica when `dp_size>1` |
 
 When the explicit endpoint is empty, the publisher reuses `RECO_ENABLE_VIPSERVER` and `RECO_VIPSERVER_DOMAIN`, or
@@ -100,6 +101,6 @@ other eligible groups report `FULL_ATTENTION_ONLY` (1). An unavailable cache top
 `UNSPECIFIED` (0). DeepSeek V4.1's excluded `csa_state` and `swa_kv` do not change its FULL-only reporting mode.
 
 FlexLB maps these modes to `QT_PREFIX_MATCH_WITH_MAMBA` and `QT_PREFIX_MATCH`, respectively, without an explicit
-query-type override. Its query Instance ID and cache-key block size must still match the publisher's registration.
+query-type override. Queries must target the publisher's effective instance ID and use the same block keys as the events.
 
 See [KVCM remote cache configuration](reuse_kv_cache.md#kvcm-remote-cache) for the shared backend settings.

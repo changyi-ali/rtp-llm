@@ -9,6 +9,7 @@
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/Executor.h"
+#include "rtp_llm/cpp/engine_base/stream/ResourceContext.h"
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
@@ -20,6 +21,7 @@
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 #include "rtp_llm/cpp/normal_engine/speculative/DSparkAdaptiveBudget.h"
+#include "rtp_llm/cpp/normal_engine/speculative/DSparkNgramPool.h"
 
 namespace rtp_llm {
 
@@ -45,7 +47,8 @@ public:
                          std::unique_ptr<ProposeModelEngineInitParams>& propose_params,
                          const std::shared_ptr<KVCacheManager>&         cache_manager,
                          MlaOpsType                                     mla_ops_type       = MlaOpsType::AUTO,
-                         int32_t                                        kv_cache_group_num = 1);
+                         int32_t                                        kv_cache_group_num = 1,
+                         std::shared_ptr<DSparkNgramPool>               dspark_ngram_pool  = nullptr);
 
     absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) override;
 
@@ -78,6 +81,9 @@ public:
     }
 
 public:
+    static std::shared_ptr<DSparkNgramPool> createDSparkNgramPool(const EngineInitParams& params);
+    void                                    stageDSparkNgramPrompt(const GenerateStreamPtr& stream) const;
+    void                                    admitDSparkNgramHistory(const GenerateStreamPtr& stream) const;
     static GenerateStreamPtr createMinFakePrefillStream(int                    max_new_tokens,
                                                         const ModelConfig&     model_config,
                                                         const RuntimeConfig&   runtime_config,
@@ -93,12 +99,12 @@ public:
                                                              bool linear_attention,
                                                              bool cache_snapshot_ready = false);
     static int               selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
+    static bool              v41AsyncCacheReservationAllowed(const std::string& model_type,
+                                                             RoleType           role_type,
+                                                             int                tp_size,
+                                                             bool               linear_attention);
 
 protected:
-    static bool                          v41AsyncCacheReservationAllowed(const std::string& model_type,
-                                                                         RoleType           role_type,
-                                                                         int                tp_size,
-                                                                         bool               linear_attention);
     static std::shared_ptr<torch::Event> bookkeepingReadyEvent(bool v41_async_reservation,
                                                                const std::shared_ptr<torch::Event>& transfer_event,
                                                                const std::shared_ptr<torch::Event>& draft_event,
@@ -106,6 +112,7 @@ protected:
     static bool dsparkPrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
     static bool dsparkDraftGraphAllowed(bool is_dspark, RoleType role_type);
     struct AcceptLenMetricsSnapshot {
+        std::optional<DSparkNgramTailTokenCounts> ngram_tail_tokens;
         int64_t total_accept_len             = 0;
         int64_t total_stream_num             = 0;
         int64_t total_propose_token_num      = 0;
@@ -163,6 +170,7 @@ protected:
         int64_t                           draft_budget = -1;
         std::optional<DSparkCapacityPlan> capacity;
         std::vector<int64_t>              stable_order;
+        DSparkNgramRound                  ngram;
         // Adaptive observations preserve proposal row identities even if the
         // scheduler reorders or retires streams before the D2H copy completes.
         std::vector<int64_t>          request_ids;
@@ -297,8 +305,6 @@ private:
                                MtpMetricsCollector& metrics_collector,
                                int64_t              schedule_time_us);
 
-    void retainDecodePublicationPages(const StreamGroups&, const GptModelInputs&, const GptModelInputs&,
-                                      const speculative::SpeculativeSamplerOutput&);
     GptModelOutputs forwardModel(ModelBase* model, const GptModelInputs& inputs, ModelInputsModelRole role);
 
     std::unique_ptr<ModelBase>                                               model_;
@@ -310,6 +316,9 @@ private:
     bool                                                                     enable_detail_log_       = false;
     int                                                                      tp_rank_                 = 0;
     ParallelismConfig                                                        parallelism_config_;
+    ModelConfig                                                              model_config_;
+    RuntimeConfig                                                            runtime_config_;
+    ResourceContext                                                          fake_resource_context_;
     kmonitor::MetricsReporterPtr                                             metrics_reporter_ = nullptr;
     MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector> tps_reporter_;
     WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector> wall_tps_reporter_;
@@ -319,9 +328,14 @@ private:
     DataType data_type_;
     size_t   hidden_size_;
     size_t   propose_step_;
+    size_t                           verify_width_;
+    bool                             dspark_ngram_enabled_ = false;
+    std::shared_ptr<DSparkNgramPool> dspark_ngram_pool_;
+
     // Fixed-width block diffusion: one draft forward emits gamma proposals;
     // unlike MTP there is no autoregressive draft loop or hidden-state chain.
-    bool is_dspark_ = false;
+    bool is_dspark_          = false;
+    bool block_verification_ = false;
     // Dedicated PREFILL workers only seed DSpARK's draft feature KV and must
     // not construct proposal wrappers or require proposal-only Markov weights.
     bool          dspark_prefill_commit_only_ = false;
@@ -374,10 +388,12 @@ private:
         torch::Tensor                 accept_len_sum_cpu;
         torch::Tensor                 accept_len_rows_gpu;
         torch::Tensor                 accept_len_rows_cpu;
+        int                           ngram_rate_bank = -1;
         torch::Tensor                 confidence_gpu;
         torch::Tensor                 confidence_cpu;
         torch::Tensor                 confidence_lengths_cpu;
-        std::vector<torch::Tensor>    host_inputs;
+        torch::Tensor                 confidence_eligible_cpu;
+        torch::Tensor                 confidence_lengths_input_cpu;
         std::vector<int32_t>          row_priorities;
         std::shared_ptr<torch::Event> ready_event;
         int64_t                       total_stream_num             = 0;

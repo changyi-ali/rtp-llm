@@ -21,6 +21,10 @@ public:
 
     void launch(std::function<void()> fn);
     void sync(const torch::Stream& wait_stream);
+    // Waits for the current host worker task to finish and returns any saved
+    // task exception without rethrowing it, allowing cleanup paths to distinguish
+    // an unproven host join from a completed task that threw.
+    std::exception_ptr waitForHostCompletion();
     torch::Stream stream() const {
         return stream_;
     }

@@ -103,6 +103,9 @@ TEST(KVCMLocalTest, ManagerKeepsRemoteControlIndependentOfHbmPublicationSettings
         if (mode != 0 && mode != 3) {
             config.kv_cache_event_instance_id = "hbm-event-instance";
         }
+        if (mode == 7) {
+            config.kv_cache_event_instance_group = "hbm-event-group";
+        }
         RuntimeConfig runtime;
         runtime.model_name = "control_fixture";
         if (mode == 3) {
@@ -167,13 +170,14 @@ TEST(KVCMLocalTest, ManagerKeepsRemoteControlIndependentOfHbmPublicationSettings
             return false;
         };
         ASSERT_TRUE(waitForRemoteState(false));
-        EXPECT_EQ(manager.block_tree_cache_->tree()->event_publisher_ != nullptr, mode == 7);
+        const bool publishes_events = mode == 3 || mode == 7;
+        EXPECT_EQ(manager.block_tree_cache_->tree()->event_publisher_ != nullptr, publishes_events);
         reporter->enabled.store(true);
         ASSERT_TRUE(waitForRemoteState(true));
         ASSERT_TRUE(reporter->waitFor("EVENT_HEARTBEAT"));
         EXPECT_EQ(manager.cache_event_publisher_->tryPublish({KVCacheEventType::BLOCK_ADD, 42, 0}),
-                  mode == 7 ? PublishResult::ACCEPTED : PublishResult::DISABLED);
-        if (mode == 7) {
+                  publishes_events ? PublishResult::ACCEPTED : PublishResult::DISABLED);
+        if (publishes_events) {
             ASSERT_TRUE(reporter->waitFor("EVENT_BLOCK_SNAPSHOT"));
             ASSERT_TRUE(reporter->waitFor("EVENT_BLOCK_ADD"));
         }
@@ -183,17 +187,14 @@ TEST(KVCMLocalTest, ManagerKeepsRemoteControlIndependentOfHbmPublicationSettings
         EXPECT_NE(requests.back().second.find("EVENT_HOST_DOWN"), std::string::npos);
         size_t registration_count = 0;
         for (const auto& request : requests) {
-            if (mode != 7) {
+            if (!publishes_events) {
                 EXPECT_EQ(request.second.find("EVENT_BLOCK_"), std::string::npos);
             }
+            autil::legacy::json::JsonMap actual;
+            autil::legacy::FromJsonString(actual, request.second);
+            EXPECT_EQ(autil::legacy::AnyCast<std::string>(actual.at("instance_id")), control.instance_id);
             if (request.first == "/api/registerInstance") {
                 ++registration_count;
-                autil::legacy::json::JsonMap actual;
-                autil::legacy::FromJsonString(actual, request.second);
-                if (mode == 7) {
-                    EXPECT_EQ(autil::legacy::AnyCast<std::string>(actual.at("instance_id")), "hbm-event-instance");
-                    continue;
-                }
                 EXPECT_EQ(actual.erase("trace_id"), 1u);
                 autil::legacy::json::JsonMap expected;
                 autil::legacy::FromJsonString(expected, expected_registration);
@@ -291,28 +292,20 @@ TEST(KVCMLocalTest, Dsv41PublisherUsesEffectiveBackendFullSpecMerge) {
                 manager.initCacheEventPublisher(reporter);
                 ASSERT_NE(manager.cache_event_publisher_, nullptr);
                 ASSERT_TRUE(reporter->waitFor("EVENT_NODE_REGISTER"));
-                EXPECT_EQ(manager.block_tree_cache_->tree()->publication_groups_.size(),
-                          tair_backend ? 1 : tags.size());
-                manager.stopCacheEventPublisher();
-                std::set<std::string> event_names;
-                for (const auto& [route, body] : reporter->requests()) {
-                    if (route != "/api/registerInstance") {
-                        continue;
-                    }
-                    autil::legacy::json::JsonMap registration;
-                    autil::legacy::FromJsonString(registration, body);
-                    const auto infos =
-                        autil::legacy::AnyCast<autil::legacy::json::JsonArray>(registration.at("location_spec_infos"));
-                    for (const auto& info : infos) {
-                        const auto fields = autil::legacy::AnyCast<autil::legacy::json::JsonMap>(info);
-                        event_names.insert(autil::legacy::AnyCast<std::string>(fields.at("name")));
-                    }
-                }
-                std::set<std::string> expected_events{"F0", "F1", "F2"};
-                if (compact_indexer) {
+                std::set<std::string> expected_events = tair_backend ? std::set<std::string>{"F"} :
+                                                                       std::set<std::string>{"F0", "F1", "F2"};
+                if (!tair_backend && compact_indexer) {
                     expected_events.insert("F2C2");
                 }
-                EXPECT_EQ(event_names, tair_backend ? std::set<std::string>{"F"} : expected_events);
+                ASSERT_EQ(manager.block_tree_cache_->tree()->publication_groups_.size(), expected_events.size());
+                for (size_t i = 0; i < expected_events.size(); ++i) {
+                    ASSERT_EQ(PublishResult::ACCEPTED,
+                              manager.cache_event_publisher_->tryPublish({KVCacheEventType::BLOCK_ADD, 42, i}));
+                }
+                for (const auto& name : expected_events) {
+                    ASSERT_TRUE(reporter->waitFor("\"name\":\"" + name + "\",\"uri\":\"event_report://"));
+                }
+                manager.stopCacheEventPublisher();
             }
         }
     }
@@ -1465,11 +1458,7 @@ TEST(KVCMLocalTest, DsparkDecodeAdmitsNativeCacheTagsAndRejectsIncompleteDraftCo
                 EXPECT_FALSE(resource.decode_endpoint);
                 EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, _, _)).Times(0);
                 EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).Times(0);
-                for (size_t attempt = 1; attempt <= 3; ++attempt) {
-                    EXPECT_TRUE(backend.backend->captureCompletedDecode(resource, 8));
-                    EXPECT_EQ(resource.decodePublicationAttempts(), std::min(attempt, size_t{2}));
-                    EXPECT_FALSE(resource.decodeCompletionSubmitted());
-                }
+                EXPECT_TRUE(backend.backend->captureCompletedDecodeForTest(resource, 8));
             }
         }
     }

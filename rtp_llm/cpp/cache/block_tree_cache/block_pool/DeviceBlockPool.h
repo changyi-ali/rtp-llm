@@ -55,7 +55,9 @@ public:
     void incRef(BlockIdxType block, DeviceBlockRefType ref_type = DeviceBlockRefType::REQUEST);
     void incRef(const BlockIdList& blocks, DeviceBlockRefType ref_type = DeviceBlockRefType::REQUEST);
     void decRef(BlockIdxType block, DeviceBlockRefType ref_type = DeviceBlockRefType::REQUEST);
-    void decRef(const BlockIdList& blocks, DeviceBlockRefType ref_type = DeviceBlockRefType::REQUEST);
+    void decRef(const BlockIdList& blocks,
+                DeviceBlockRefType ref_type  = DeviceBlockRefType::REQUEST,
+                bool*              committed = nullptr);
 
     // Prepare capacity before an asynchronous owner takes existing REQUEST
     // references. The release accepts null slots and reports capacity change
@@ -103,7 +105,8 @@ public:
     bool tryReplaceRequestReferences(const std::vector<RequestReferenceUpdate>& reference_updates,
                                      int                                        replacement_count,
                                      BlockIndicesType&                          replacements,
-                                     int&                                       required_free_blocks);
+                                     int&                                       required_free_blocks,
+                                     bool*                                      committed = nullptr);
     bool isExclusiveRequestBlock(BlockIdxType block) const;
     bool hasRequestRef(BlockIdxType block) const;
 

@@ -1,5 +1,6 @@
 package org.flexlb.service;
 
+import io.grpc.Context;
 import org.apache.commons.lang3.StringUtils;
 import org.flexlb.consistency.LBStatusConsistencyService;
 import org.flexlb.dao.master.WorkerStatus;
@@ -91,18 +92,25 @@ public class VitCacheDirectory {
                 }
                 wasMaster = true;
             }
-            CacheVersionPB request = CacheVersionPB.newBuilder().setNeedCacheKeys(true).build();
-            Flux.fromIterable(due).flatMap(worker -> Mono.defer(() -> Mono.fromFuture(grpc.getMultimodalCacheStatusAsync(
-                            worker.getIp(), worker.getGrpcPort(), request, 2000)))
-                    .filter(response -> response.hasMultimodalCache())
-                    .doOnNext(response -> replace(worker, response.getMultimodalCache()))
-                    .onErrorResume(error -> {
-                        Logger.debug("ViT cache snapshot unavailable for {}: {}", worker.getIpPort(), error.toString());
-                        return Mono.empty();
-                    }), 4).then().block();
+            refreshSnapshots(due).block();
         } catch (Exception error) {
             Logger.warn("ViT cache sync failed: {}", error.toString());
         }
+    }
+
+    Mono<Void> refreshSnapshots(List<WorkerStatus> due) {
+        CacheVersionPB request = CacheVersionPB.newBuilder().setNeedCacheKeys(true).build();
+        // flatMap can start the next poll inside the previous RPC's completion callback.
+        Context refreshContext = Context.current();
+        return Flux.fromIterable(due).flatMap(worker -> Mono.fromCallable(refreshContext.wrap(() ->
+                        grpc.getMultimodalCacheStatusAsync(worker.getIp(), worker.getGrpcPort(), request, 2000)))
+                .flatMap(Mono::fromFuture)
+                .filter(response -> response.hasMultimodalCache())
+                .doOnNext(response -> replace(worker, response.getMultimodalCache()))
+                .onErrorResume(error -> {
+                    Logger.debug("ViT cache snapshot unavailable for {}: {}", worker.getIpPort(), error.toString());
+                    return Mono.empty();
+                }), 4).then();
     }
 
     synchronized boolean replace(WorkerStatus worker, MultimodalCacheStatusPB response) {

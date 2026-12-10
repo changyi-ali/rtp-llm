@@ -92,6 +92,15 @@ TEST(DSparkSampleSeedTest, BoundedRejectionReservesAnIndependentResidualDraw) {
     }
 }
 
+TEST(DSparkSampleSeedTest, BlockRollbackUsesFreshDrawsForOverlappingPositions) {
+    const uint64_t seed = 837;
+    for (int64_t slot = 1; slot <= 5; ++slot) {
+        const auto first = dsparkBlockUniformAt(seed, 10, slot);
+        EXPECT_EQ(first, dsparkBlockUniformAt(seed, 10, slot));
+        EXPECT_NE(first, dsparkBlockUniformAt(seed, 11, slot - 1));
+    }
+}
+
 TEST(DSparkSampleSeedTest, ResidualHistoryDoesNotBiasTheNextRoundAcceptance) {
     // Round one always rejects: q=delta(2), p=(1/2,1/2,0). Its residual
     // uniform chooses history token 0 or 1. In round two q=delta(2), with

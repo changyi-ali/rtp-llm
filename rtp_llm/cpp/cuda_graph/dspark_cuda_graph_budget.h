@@ -65,21 +65,24 @@ struct DSparkCapturedCapacity {
     int64_t token_capacity;
     int     capture_budget;  // Fractional bank: maximum draft capacity of a single dummy row.
 
-    // Nonzero for an exact fractional budget at this live batch size. Integer
-    // fixed banks retain their policy of spending spare captured capacity.
+    // Nominal rows for this batch, used for capture prefix lengths and idle DP ranks.
     int64_t exact_query_rows = 0;
+    // When nonzero, real requests can spend this many rows including graph padding.
+    int64_t live_query_rows = 0;
 
     bool operator==(const DSparkCapturedCapacity& other) const {
         return graph_batch == other.graph_batch && token_capacity == other.token_capacity
-               && capture_budget == other.capture_budget && exact_query_rows == other.exact_query_rows;
+               && capture_budget == other.capture_budget && exact_query_rows == other.exact_query_rows
+               && live_query_rows == other.live_query_rows;
     }
 };
 
 // Each configured capture bucket remains one graph. Slot B maps directly to
 // the next captured G and stores both live query rows Q(B) and capacity C(G).
 inline std::vector<DSparkCapturedCapacity> makeDSparkFractionalCapacityTable(const std::vector<int>& capture_batches,
-                                                                             const std::vector<int64_t>& draft_rows) {
-    if (capture_batches.empty() || draft_rows.size() < 2 || draft_rows[1] <= 0
+                                                                             const std::vector<int64_t>& draft_rows,
+                                                                             int ngram_neural_drafts = 0) {
+    if (capture_batches.empty() || draft_rows.size() < 2 || draft_rows[1] < 0
         || draft_rows[1] >= std::numeric_limits<int>::max()) {
         throw std::invalid_argument("invalid fractional DSpARK capture budget");
     }
@@ -97,10 +100,14 @@ inline std::vector<DSparkCapturedCapacity> makeDSparkFractionalCapacityTable(con
             throw std::invalid_argument("DSpARK capture batches must be positive and strictly increasing");
         }
         const int64_t capacity = query_rows(graph_batch);
-        for (int64_t b = static_cast<int64_t>(table.size()); b < graph_batch; ++b) {
-            table.push_back({graph_batch, capacity, max_dummy_draft, query_rows(b)});
+        for (int64_t b = static_cast<int64_t>(table.size()); b <= graph_batch; ++b) {
+            // Only the neural drafts are guaranteed before proposal. An n-gram miss
+            // must still supply enough candidates to fill the frozen live layout.
+            const int64_t live = ngram_neural_drafts > 0 && max_dummy_draft > 0 ?
+                                     std::min(capacity, b * (int64_t{1} + ngram_neural_drafts)) :
+                                     0;
+            table.push_back({graph_batch, capacity, max_dummy_draft, query_rows(b), live});
         }
-        table.push_back({graph_batch, capacity, max_dummy_draft, capacity});
     }
     return table;
 }
@@ -116,7 +123,7 @@ struct DSparkCapacityPlan {
 };
 
 inline std::optional<DSparkCapacityPlan>
-makeDSparkCapacityPlan(const DSparkCapturedCapacity& graph, int64_t real_batch, int gamma) {
+makeDSparkCapacityPlan(const DSparkCapturedCapacity& graph, int64_t real_batch, int gamma, bool idle_rank = false) {
     if (gamma <= 0 || gamma == std::numeric_limits<int>::max() || graph.capture_budget < 0
         || graph.capture_budget > gamma || real_batch <= 0 || graph.graph_batch < real_batch
         || graph.token_capacity > std::numeric_limits<int32_t>::max() || graph.exact_query_rows < 0) {
@@ -133,7 +140,11 @@ makeDSparkCapacityPlan(const DSparkCapturedCapacity& graph, int64_t real_batch, 
             || graph.token_capacity - rows > (graph.graph_batch - real_batch) * width) {
             return std::nullopt;
         }
-        return DSparkCapacityPlan{graph, real_batch, rows};
+        const int64_t live = graph.live_query_rows > 0 ? graph.live_query_rows : rows;
+        if (live < rows || live > graph.token_capacity || live > real_batch * (gamma + 1)) {
+            return std::nullopt;
+        }
+        return DSparkCapacityPlan{graph, real_batch, idle_rank ? rows : live};
     }
     if (graph.capture_budget >= gamma || graph.token_capacity != graph.graph_batch * width) {
         return std::nullopt;
@@ -141,11 +152,12 @@ makeDSparkCapacityPlan(const DSparkCapturedCapacity& graph, int64_t real_batch, 
     return DSparkCapacityPlan{graph, real_batch, std::min(graph.token_capacity, real_batch * (gamma + 1))};
 }
 
-// A unique fixed bank serves its frozen capacity plan, or the unchanged
-// B*(k+1) geometry used by whole-idle-DP fake alignment. No Q/B bank inference.
+// An idle DP rank replays the same bank with its nominal rows. A real round's
+// packed input is also checked against its frozen plan before forward.
 inline bool isDSparkCapacityShape(const DSparkCapacityPlan& plan, int64_t rows) {
-    return rows == plan.query_rows
-           || (plan.graph.exact_query_rows == 0 && rows == plan.real_batch * (plan.graph.capture_budget + 1));
+    const int64_t idle_rows = plan.graph.exact_query_rows > 0 ? plan.graph.exact_query_rows :
+                                                                plan.real_batch * (plan.graph.capture_budget + 1);
+    return rows == plan.query_rows || rows == idle_rows;
 }
 
 inline int64_t dsparkDummyQueryLength(int64_t real_rows, int64_t capacity, int64_t ghost, int width) {

@@ -197,6 +197,25 @@ class DSparkConfidenceArgumentsTest(TestCase):
         self.assertEqual(config.sp_dspark_verify_mode, "dense")
         self.assertEqual(config.sp_dspark_verify_budget_mode, "fixed")
 
+    def test_rejection_sample_method_configuration_and_pickle(self):
+        for args, env, method in (
+            ([], {}, "standard"),
+            ([], {"SP_REJECTION_SAMPLE_METHOD": "block"}, "block"),
+            (
+                ["--sp_rejection_sample_method", "block"],
+                {"SP_REJECTION_SAMPLE_METHOD": "standard"},
+                "block",
+            ),
+        ):
+            with self.subTest(args=args, env=env):
+                config = self.parse_config(args, env)
+                self.assertEqual(config.sp_rejection_sample_method, method)
+                self.assertEqual(
+                    len(config.__getstate__()), 17 if method == "standard" else 18
+                )
+                restored = pickle.loads(pickle.dumps(config))
+                self.assertEqual(restored.sp_rejection_sample_method, method)
+
     def test_cli_overrides_environment_and_survives_pickle(self):
         config = self.parse_config(
             [
@@ -300,14 +319,18 @@ class DSparkConfidenceArgumentsTest(TestCase):
         state = config.__getstate__()
         # Older pickles stored the budget as a Python int at index 14.
         self.assertIs(type(state[14]), int)
-        for size in (10, 11, 12, 15, 16):
+        for size in (10, 11, 12, 15, 16, 17):
             with self.subTest(size=size):
                 restored = type(config).__new__(type(config))
                 restored.__setstate__(state[:size])
                 self.assertEqual(
-                    restored.sp_dspark_verify_mode, "packed" if size == 16 else "dense"
+                    restored.sp_dspark_verify_mode, "packed" if size >= 16 else "dense"
                 )
-                self.assertEqual(restored.sp_dspark_verify_budget_mode, "fixed")
+                self.assertEqual(
+                    restored.sp_dspark_verify_budget_mode,
+                    "adaptive" if size >= 17 else "fixed",
+                )
+                self.assertEqual(restored.sp_rejection_sample_method, "standard")
                 self.assertEqual(
                     restored.sp_dspark_verify_budget, 2 if size >= 15 else -1
                 )
@@ -315,6 +338,75 @@ class DSparkConfidenceArgumentsTest(TestCase):
                     restored.sp_dspark_confidence_mode,
                     "bounded" if size >= 15 else "off",
                 )
+
+    def test_ngram_pickle_and_integer_capture_use_exact_eligible_budget(self):
+        from rtp_llm.config.engine_config import (
+            EngineConfig,
+            dspark_draft_rows_by_batch,
+        )
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+
+        configs = PyEnvConfigs()
+        configs.sp_config = self.parse_config(
+            ["--sp_type", "dspark"],
+            {
+                "GEN_NUM_PER_CIRCLE": "5",
+                "SP_DSPARK_NGRAM_MODE": "tail_extend",
+                "SP_DSPARK_VERIFY_MAX_DRAFT_TOKENS": "7",
+                "SP_DSPARK_VERIFY_MODE": "packed",
+                "SP_DSPARK_CONFIDENCE_MODE": "bounded",
+            },
+        )
+        configs.sp_config = pickle.loads(pickle.dumps(configs.sp_config))
+        self.assertEqual(configs.sp_config.sp_dspark_ngram_mode, "tail_extend")
+        self.assertEqual(configs.sp_config.sp_dspark_verify_max_draft_tokens, 7)
+        self.assertEqual(configs.sp_config.sp_dspark_ngram_branch_policy, "prefix")
+        self.assertEqual(configs.sp_config.sp_dspark_ngram_low_conf_threshold, 0.5)
+        self.assertEqual(len(configs.sp_config.__getstate__()), 19)
+        hybrid = self.parse_config(
+            ["--sp_type", "dspark"],
+            {
+                "GEN_NUM_PER_CIRCLE": "5",
+                "SP_DSPARK_NGRAM_MODE": "hybrid_both",
+                "SP_DSPARK_NGRAM_BRANCH_POLICY": "latest",
+                "SP_DSPARK_NGRAM_LOW_CONF_THRESHOLD": "0.75",
+                "SP_DSPARK_VERIFY_MAX_DRAFT_TOKENS": "7",
+                "SP_DSPARK_VERIFY_MODE": "packed",
+                "SP_DSPARK_CONFIDENCE_MODE": "bounded",
+            },
+        )
+        hybrid = pickle.loads(pickle.dumps(hybrid))
+        self.assertEqual(hybrid.sp_dspark_ngram_mode, "hybrid_both")
+        self.assertEqual(hybrid.sp_dspark_ngram_branch_policy, "latest")
+        self.assertEqual(hybrid.sp_dspark_ngram_low_conf_threshold, 0.75)
+        self.assertEqual(hybrid.to_string(), configs.sp_config.to_string())
+        for config, legacy_size in ((configs.sp_config, 19), (hybrid, 21)):
+            with self.subTest(ngram_mode=config.sp_dspark_ngram_mode):
+                state = config.__getstate__()
+                self.assertEqual(len(state), legacy_size)
+                combined = pickle.loads(pickle.dumps(config))
+                combined.sp_rejection_sample_method = "block"
+                self.assertEqual(combined.__getstate__(), state + ("block",))
+                restored = pickle.loads(pickle.dumps(combined))
+                self.assertEqual(restored.__getstate__(), combined.__getstate__())
+                self.assertEqual(restored.to_string(), config.to_string())
+        # KVCM includes this serialized draft description in its instance identity.
+        old_config = type(configs.sp_config).__new__(type(configs.sp_config))
+        old_config.__setstate__(configs.sp_config.__getstate__()[:17])
+        self.assertEqual(old_config.sp_dspark_ngram_mode, "off")
+        self.assertEqual(len(old_config.__getstate__()), 17)
+        self.assertEqual(configs.sp_config.to_string(), old_config.to_string())
+        configs.concurrency_config.concurrency_limit = 4
+        engine = EngineConfig.create(configs)
+        engine.runtime_config.max_generate_batch_size = 4
+        for budget, rows in (
+            (0, [0, 0, 0, 0, 0]),
+            (5, [0, 5, 10, 15, 20]),
+            (3.4, [0, 4, 7, 11, 14]),
+        ):
+            engine.sp_config.sp_dspark_verify_budget = budget
+            self.assertEqual(dspark_draft_rows_by_batch(engine), rows)
+            self.assertEqual(engine.sp_config.to_string(), old_config.to_string())
 
     def test_fixed_draft_rows_follow_final_worker_config_after_pickle(self):
         from rtp_llm.config.engine_config import (
@@ -371,6 +463,7 @@ class DSparkConfidenceArgumentsTest(TestCase):
 
     def test_cli_and_environment_reject_invalid_mode_or_numeric_syntax(self):
         for name, value in (
+            ("sp_rejection_sample_method", "unknown"),
             ("sp_dspark_confidence_mode", "adaptive"),
             ("sp_dspark_verify_mode", "ragged"),
             ("sp_dspark_verify_budget_mode", "dynamic"),

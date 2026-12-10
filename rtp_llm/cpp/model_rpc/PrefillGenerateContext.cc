@@ -109,7 +109,9 @@ grpc::Status PrefillGenerateContext::closeGrpcStream(const std::string& attempt_
         return last_grpc_stream_closed_status;
     }
     grpc_stream_closed = true;
-    if (cancelled() || isRequestCancelled()) {
+    // A failed prefill cannot supply the remaining KV blocks. Half-closing alone
+    // leaves decode waiting for them and delays propagation of the prefill error.
+    if (hasError() || isRequestCancelled()) {
         tryCancelDownstream();
     }
     if (client_stream) {

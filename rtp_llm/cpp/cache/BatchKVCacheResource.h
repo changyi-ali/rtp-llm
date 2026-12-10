@@ -18,6 +18,7 @@ class DeviceBlockPool;
 class StorageCompletionAdmission;
 // A completed FULL prefix and the native state pages admitted for publication.
 struct DecodeEndpoint {
+    size_t start_key{0};
     size_t end{0};
     // A release snapshot can carry validated state at multiple absolute slots.
     // Null state slots are intentionally FULL-only keys.
@@ -42,24 +43,6 @@ struct DecodeEndpoint {
     // FULL holds are slot-indexed. STATE/SWA hold only this endpoint's required
     // tail pages and are never inherited from another endpoint.
     std::unordered_map<std::string, PageHolds> pages;
-
-    // DSpark candidates share each unchanged FULL prefix as one owner.
-    // Only the new suffix is allocated or released on the Decode path.
-    struct FullPrefix {
-        size_t first = 0;
-        std::shared_ptr<const FullPrefix> previous;
-        PageHolds suffix;
-
-        BlockIndicesType blockIds() const {
-            BlockIndicesType blocks(first + suffix.size(), NULL_BLOCK_IDX);
-            for (auto segment = this; segment; segment = segment->previous.get()) {
-                for (size_t i = 0; i < segment->suffix.size(); ++i)
-                    blocks.at(segment->first + i) = segment->suffix[i]->block;
-            }
-            return blocks;
-        }
-    };
-    std::unordered_map<std::string, std::shared_ptr<const FullPrefix>> full_prefixes;
 };
 class BatchKVCacheResource {
 public:
@@ -74,7 +57,6 @@ public:
         if (batch_size != batch_resource.size()) {
             resetDecodePublication();
             decode_endpoint.reset();
-            decode_provisional_endpoints.clear();
         }
         batch_resource.resize(batch_size);
         cache_keys_initialized_ = false;
@@ -108,6 +90,15 @@ public:
         }
 
         return batch_resource[0].maxBlocksNum();
+    }
+
+    bool hasAnyBlocks() const {
+        for (const auto& resource : batch_resource) {
+            if (resource.maxBlocksNum() > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     const BlockIndicesType& blocks(int batch_id, std::string_view tag) const {
@@ -151,7 +142,6 @@ public:
     void clearBlocks() {
         resetDecodePublication();
         decode_endpoint.reset();
-        decode_provisional_endpoints.clear();
         resizeBlocks(0, 0);
     }
 
@@ -237,21 +227,17 @@ public:
 
     void swap(BatchKVCacheResource& other) noexcept {
         decode_endpoint.swap(other.decode_endpoint);
-        decode_provisional_endpoints.swap(other.decode_provisional_endpoints);
         decode_publication_keys.swap(other.decode_publication_keys);
-        std::swap(dspark_decode_publication_unit, other.dspark_decode_publication_unit);
-        std::swap(dspark_decode_start, other.dspark_decode_start);
-        std::swap(dspark_release_computed_end, other.dspark_release_computed_end);
-        dspark_state_backfills.swap(other.dspark_state_backfills);
-        dspark_release_admission.swap(other.dspark_release_admission);
-        std::swap(dspark_release_provenance_lost, other.dspark_release_provenance_lost);
-        std::swap(dspark_release_stop_clipped, other.dspark_release_stop_clipped);
-        std::swap(decode_completion_submitted_, other.decode_completion_submitted_);
-        std::swap(decode_preparing_, other.decode_preparing_);
-        std::swap(decode_attempts_, other.decode_attempts_);
+        std::swap(decode_publication_unit, other.decode_publication_unit);
+        std::swap(decode_start, other.decode_start);
+        std::swap(decode_release_computed_end, other.decode_release_computed_end);
+        decode_state_backfills.swap(other.decode_state_backfills);
+        decode_release_admission.swap(other.decode_release_admission);
+        std::swap(decode_release_provenance_lost, other.decode_release_provenance_lost);
+        std::swap(decode_release_linear_state_invalid, other.decode_release_linear_state_invalid);
+        std::swap(prefill_computed_end_, other.prefill_computed_end_);
         std::swap(decode_eos_at_, other.decode_eos_at_);
         std::swap(decode_deadline_, other.decode_deadline_);
-        std::swap(prefill_computed_end_, other.prefill_computed_end_);
         swapBlockStorage(other);
     }
 
@@ -318,72 +304,67 @@ public:
     }
 
     std::shared_ptr<const DecodeEndpoint> decode_endpoint;
-    // Only the latest confirmed endpoint survives the current verify packet.
-    // Its FULL prefix may share pages with earlier captures.
-    using DecodeEndpoints = std::vector<std::shared_ptr<const DecodeEndpoint>>;
-    DecodeEndpoints decode_provisional_endpoints;
     std::shared_ptr<const CacheKeysType> decode_publication_keys;
-    size_t dspark_decode_publication_unit = 0;
-    size_t dspark_decode_start = 0;
-    std::optional<size_t> dspark_release_computed_end;
+    size_t decode_publication_unit = 0;
+    size_t decode_start = 0;
+    std::optional<size_t> decode_release_computed_end;
     // Sparse provenance for hole fills during decode. A recycled slot can
     // have the same numeric page ID, but cannot prove pre-allocation writes.
-    std::unordered_map<std::string, std::unordered_map<size_t, size_t>> dspark_state_backfills;
-    std::shared_ptr<StorageCompletionAdmission> dspark_release_admission;
-    bool dspark_release_provenance_lost = false;
-    bool dspark_release_stop_clipped = false;
+    std::unordered_map<std::string, std::unordered_map<size_t, size_t>> decode_state_backfills;
+    std::shared_ptr<StorageCompletionAdmission> decode_release_admission;
+    bool decode_release_provenance_lost = false;
+    // Sticky guard: true if a speculative step exceeded seq_size_per_block (>1) tokens
+    // using raw GPU or host counts, saw seq_size_per_block <= 0, or performed a forced
+    // speculative swap after decode_release_computed_end was locked.
+    bool decode_release_linear_state_invalid = false;
 
-    // Scheduler-owned idempotency only. Payloads stay in their native GPU pools;
-    // StorageBackend owns the retained references after EOS admission.
-    bool& decodeCompletionSubmitted() const {
-        return decode_completion_submitted_;
-    }
-    bool mayAttemptDecodePublication(DecodePublicationClock::time_point now = DecodePublicationClock::now()) const {
-        return !decode_completion_submitted_ && !decode_preparing_ && decode_attempts_ < 2
-               && (!decode_deadline_ || now < *decode_deadline_);
-    }
-    bool beginDecodePublication(DecodePublicationClock::time_point now = DecodePublicationClock::now()) const {
-        if (!mayAttemptDecodePublication(now)) return false;
-        ++decode_attempts_;
-        decode_preparing_ = true;
-        return true;
-    }
-    void endDecodePublication() const noexcept { decode_preparing_ = false; }
-    size_t decodePublicationAttempts() const { return decode_attempts_; }
-    DecodePublicationClock::time_point decodePublicationDeadline(std::chrono::milliseconds timeout,
-        DecodePublicationClock::time_point now = DecodePublicationClock::now()) const {
-        if (!decode_deadline_) decode_deadline_ = decode_eos_at_.value_or(now) + timeout;
-        return *decode_deadline_;
-    }
-    void recordDecodePublicationEos(DecodePublicationClock::time_point at = DecodePublicationClock::now()) const {
-        if (!decode_eos_at_) decode_eos_at_ = at;
-    }
-    const auto& decodePublicationEos() const { return decode_eos_at_; }
     bool recordPrefillComputedEnd(int64_t end) const {
         if (end < 0 || (prefill_computed_end_ && *prefill_computed_end_ != end)) return false;
         prefill_computed_end_ = end;
         return true;
     }
     const auto& prefillComputedEnd() const { return prefill_computed_end_; }
+    size_t decodePublicationSkipKeys(size_t actual_computed_end, size_t canonical_unit) const {
+        if (canonical_unit == 0) {
+            return 0;
+        }
+        if (const auto& handoff = prefillComputedEnd();
+            handoff && *handoff >= 0 && static_cast<size_t>(*handoff) <= actual_computed_end) {
+            return static_cast<size_t>(*handoff) / canonical_unit;
+        }
+        if (decode_start == 0) {
+            return 0;
+        }
+        const size_t bounded_start = std::min(decode_start, actual_computed_end);
+        return (bounded_start + canonical_unit - 1) / canonical_unit;
+    }
+
+    void recordDecodePublicationEos(DecodePublicationClock::time_point at = DecodePublicationClock::now()) const {
+        if (!decode_eos_at_) decode_eos_at_ = at;
+    }
+    const auto& decodePublicationEos() const { return decode_eos_at_; }
+    DecodePublicationClock::time_point decodePublicationDeadline(
+        std::chrono::milliseconds timeout,
+        DecodePublicationClock::time_point now = DecodePublicationClock::now()) const {
+        if (!decode_deadline_) decode_deadline_ = decode_eos_at_.value_or(now) + timeout;
+        return *decode_deadline_;
+    }
 
 private:
-    mutable bool                 decode_completion_submitted_{false};
-    mutable bool                 decode_preparing_{false};
-    mutable size_t               decode_attempts_{0};
-    mutable std::optional<DecodePublicationClock::time_point> decode_eos_at_, decode_deadline_;
     mutable std::optional<int64_t> prefill_computed_end_;
+    mutable std::optional<DecodePublicationClock::time_point> decode_eos_at_, decode_deadline_;
     void resetDecodePublication() {
         decode_publication_keys.reset();
-        dspark_decode_publication_unit = 0;
-        dspark_decode_start = 0;
-        dspark_release_computed_end.reset();
-        dspark_state_backfills.clear();
-        dspark_release_admission.reset();
-        dspark_release_provenance_lost = false;
-        dspark_release_stop_clipped = false;
-        decode_completion_submitted_ = decode_preparing_ = false;
-        decode_attempts_ = 0;
-        decode_eos_at_.reset(); decode_deadline_.reset(); prefill_computed_end_.reset();
+        decode_publication_unit = 0;
+        decode_start = 0;
+        decode_release_computed_end.reset();
+        decode_state_backfills.clear();
+        decode_release_admission.reset();
+        decode_release_provenance_lost = false;
+        decode_release_linear_state_invalid = false;
+        prefill_computed_end_.reset();
+        decode_eos_at_.reset();
+        decode_deadline_.reset();
     }
     std::vector<KVCacheResource> batch_resource;  // [batch_size]
     bool                         cache_keys_initialized_{false};

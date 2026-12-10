@@ -45,6 +45,8 @@ protected:
         guard_.reset();
     }
 
+    void benchmarkBudgetedVerifyGraph(int64_t batch, int64_t gamma);
+
     static torch::TensorOptions cudaInt32() {
         return torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
     }
@@ -743,8 +745,9 @@ MtpDSparkBudgetedVerifyInputs oldBudgetedVerify(const torch::Tensor&        rate
                                                 const torch::Tensor&        prefixes,
                                                 int64_t                     budget,
                                                 cudaStream_t                stream,
-                                                bool                        copy_proposals = true,
-                                                const torch::Tensor&        prebuilt_order = {}) {
+                                                bool                        copy_proposals    = true,
+                                                const torch::Tensor&        prebuilt_order    = {},
+                                                const torch::Tensor&        candidate_lengths = {}) {
     const auto                    batch = rates.size(0), gamma = rates.size(1), width = gamma + 1;
     const auto                    i32 = anchors.options(), i64 = i32.dtype(torch::kInt64);
     MtpDSparkBudgetedVerifyInputs out;
@@ -758,7 +761,11 @@ MtpDSparkBudgetedVerifyInputs oldBudgetedVerify(const torch::Tensor&        rate
         }
         auto valid          = torch::isfinite(rates).logical_and(rates.ge(0.0)).logical_and(rates.le(1.0));
         auto clean          = torch::where(valid, rates, torch::zeros_like(rates));
-        auto scores         = std::get<0>(clean.cumprod(1).cummin(1)).index_select(0, order);
+        auto scores         = std::get<0>(clean.cumprod(1).cummin(1));
+        if (candidate_lengths.defined()) {
+            scores.masked_fill_(torch::arange(gamma, i32) >= candidate_lengths.unsqueeze(1), -1.0f);
+        }
+        scores              = scores.index_select(0, order);
         auto selected_order = torch::argsort(scores.reshape({-1}), true, 0, true);
         auto selected       = torch::zeros({rates.numel()}, i32);
         selected.index_fill_(0, selected_order.narrow(0, 0, budget), 1);
@@ -873,10 +880,40 @@ TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyMatchesIndependentDyadicFrontier) 
     }
 }
 
+TEST_F(MtpRoundHeadPrepareTest, NgramHitLengthsExcludeMissesFromFusedPackedRows) {
+    const auto i32 = cudaInt32();
+    for (int width = 6; width <= 16; ++width) {
+        SCOPED_TRACE(width);
+        auto rates     = torch::zeros({4, width}, i32.dtype(torch::kFloat));
+        auto proposals = torch::arange(4 * width, i32).reshape({4, width});
+        auto anchors   = torch::tensor({100, 101, 102, 103}, i32);
+        auto prefixes  = torch::tensor({11, 15, 18, 21}, i32);
+        for (int tail_hits : {0, width - 5}) {
+            const auto caps = torch::tensor({5, 5 + tail_hits, 5, 5}, i32);
+            for (int k : {0, 7, 20}) {
+                auto out = tryMtpDSparkBudgetedVerifyPrepare(
+                    rates, {1, 0, 2, 3}, anchors, proposals, {}, {}, prefixes, k, stream_, true, true, caps);
+                ASSERT_TRUE(out.packed.tokens.defined());
+                const int                  hit   = std::min(5 + tail_hits, k);
+                const int                  first = std::min(5, k - hit);
+                const int                  third = std::min(5, k - hit - first);
+                const std::vector<int32_t> lengths{first, hit, third, k - hit - first - third};
+                EXPECT_TRUE(torch::equal(out.valid_draft_lengths, torch::tensor(lengths, i32)));
+                std::vector<int64_t> map;
+                for (int row = 0; row < 4; ++row) {
+                    for (int pos = 0; pos <= lengths[row]; ++pos)
+                        map.push_back(row * (width + 1) + pos);
+                }
+                EXPECT_TRUE(torch::equal(out.packed_to_dense.cpu(), torch::tensor(map, torch::kInt64)));
+            }
+        }
+    }
+}
+
 TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyMatchesOldPlannerAndPackingForShapesStridesAndOptions) {
     const auto i32 = cudaInt32(), fp32 = i32.dtype(torch::kFloat32);
     for (int64_t batch : {2, 3, 31, 32, 47, 48, 49, 64, 128, 129, 255, 256}) {
-        for (int64_t gamma : {1, 5, 8}) {
+        for (int64_t gamma : {1, 5, 8, 10, 16}) {
             std::vector<int64_t> order(batch);
             std::iota(order.rbegin(), order.rend(), 0);
             auto rates   = torch::rand({batch, gamma}, fp32);
@@ -939,7 +976,7 @@ TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyPreservesFloatBoundarySubnormalAnd
 }
 
 TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyRejectsUnsupportedLayoutsAndMalformedIdentityOrder) {
-    for (const auto& shape : {std::make_pair(1, 5), std::make_pair(257, 5), std::make_pair(48, 9)}) {
+    for (const auto& shape : {std::make_pair(1, 5), std::make_pair(257, 5), std::make_pair(48, 17)}) {
         const auto           batch = shape.first, gamma = shape.second;
         std::vector<int64_t> order(batch);
         std::iota(order.begin(), order.end(), 0);
@@ -1150,9 +1187,9 @@ TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyCleanMicrobenchmarkAndOptionalTrac
     }
 }
 
-TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyGraphGpuBenchmark) {
+void MtpRoundHeadPrepareTest::benchmarkBudgetedVerifyGraph(int64_t batch, int64_t gamma) {
     const auto           i32   = cudaInt32();
-    constexpr int64_t    batch = 48, gamma = 5, budget = batch * 3;
+    const int64_t        budget            = batch * 3;
     constexpr int        replays_per_batch = 128, warmup_batches = 10, samples = 7;
     std::vector<int64_t> order(batch);
     std::iota(order.rbegin(), order.rend(), 0);
@@ -1164,13 +1201,24 @@ TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyGraphGpuBenchmark) {
     // Both order tensors outlive every captured graph. The baseline captures
     // the production H2D upload explicitly, while its helper consumes the
     // already allocated device tensor and creates no temporary host source.
+    auto candidate_lengths = gamma > 5 ? 5 + torch::arange(batch, i32) % (gamma - 4) : torch::Tensor();
     auto order_host   = torch::tensor(order, torch::kInt64).pin_memory();
     auto order_device = torch::empty({batch}, i32.dtype(torch::kInt64));
     order_device.copy_(order_host, true);
-    auto warm_old =
-        oldBudgetedVerify(rates, order, anchors, proposals, history, {}, prefixes, budget, stream_, true, order_device);
+    auto warm_old = oldBudgetedVerify(rates,
+                                      order,
+                                      anchors,
+                                      proposals,
+                                      history,
+                                      {},
+                                      prefixes,
+                                      budget,
+                                      stream_,
+                                      true,
+                                      order_device,
+                                      candidate_lengths);
     auto warm_new = tryMtpDSparkBudgetedVerifyPrepare(
-        rates, order, anchors, proposals, history, {}, prefixes, budget, stream_, true);
+        rates, order, anchors, proposals, history, {}, prefixes, budget, stream_, true, false, candidate_lengths);
     expectBudgetedVerifyEqual(warm_new, warm_old);
     ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
 
@@ -1178,13 +1226,23 @@ TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyGraphGpuBenchmark) {
     MtpDSparkBudgetedVerifyInputs old_outputs, fused_outputs;
     old_step.capture_begin();
     order_device.copy_(order_host, true);
-    old_outputs =
-        oldBudgetedVerify(rates, order, anchors, proposals, history, {}, prefixes, budget, stream_, true, order_device);
+    old_outputs = oldBudgetedVerify(rates,
+                                    order,
+                                    anchors,
+                                    proposals,
+                                    history,
+                                    {},
+                                    prefixes,
+                                    budget,
+                                    stream_,
+                                    true,
+                                    order_device,
+                                    candidate_lengths);
     old_step.capture_end();
     old_step.instantiate();
     fused_step.capture_begin();
     fused_outputs = tryMtpDSparkBudgetedVerifyPrepare(
-        rates, order, anchors, proposals, history, {}, prefixes, budget, stream_, true);
+        rates, order, anchors, proposals, history, {}, prefixes, budget, stream_, true, false, candidate_lengths);
     fused_step.capture_end();
     fused_step.instantiate();
     ASSERT_EQ(cudaGraphLaunch(old_step.raw_cuda_graph_exec(), stream_), cudaSuccess);
@@ -1291,16 +1349,24 @@ TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyGraphGpuBenchmark) {
     expectBudgetedVerifyEqual(fused_outputs, old_outputs);
     for (int mode = 0; mode < 2; ++mode) {
         std::sort(gpu_us[mode].begin(), gpu_us[mode].end());
-        std::cout << "dspark_postsample_graph_gpu_bench B=48 gamma=5 budget=144 queries=192 mode="
-                  << (mode ? "fused" : "old") << " pipeline_median_us=" << gpu_us[mode][samples / 2]
-                  << " pipeline_min_us=" << gpu_us[mode].front() << " pipeline_max_us=" << gpu_us[mode].back()
-                  << " step_nodes=" << counts[mode].total << " kernel_nodes=" << counts[mode].kernels
-                  << " h2d_nodes=" << counts[mode].h2d << " d2d_nodes=" << counts[mode].d2d
-                  << " d2h_nodes=" << counts[mode].d2h << " other_copy_nodes=" << counts[mode].other_copies
-                  << " other_nodes=" << counts[mode].other << " child_replays=" << replays_per_batch
-                  << " warmup_batches=" << warmup_batches << " samples=" << samples
+        std::cout << "dspark_postsample_graph_gpu_bench B=" << batch << " gamma=" << gamma << " budget=" << budget
+                  << " queries=" << (batch + budget) << " mode=" << (mode ? "fused" : "old")
+                  << " pipeline_median_us=" << gpu_us[mode][samples / 2] << " pipeline_min_us=" << gpu_us[mode].front()
+                  << " pipeline_max_us=" << gpu_us[mode].back() << " step_nodes=" << counts[mode].total
+                  << " kernel_nodes=" << counts[mode].kernels << " h2d_nodes=" << counts[mode].h2d
+                  << " d2d_nodes=" << counts[mode].d2d << " d2h_nodes=" << counts[mode].d2h
+                  << " other_copy_nodes=" << counts[mode].other_copies << " other_nodes=" << counts[mode].other
+                  << " child_replays=" << replays_per_batch << " warmup_batches=" << warmup_batches
+                  << " samples=" << samples
                   << " copies=included gpu_graph_scheduling=included host_per_op_dispatch=excluded profiler=off"
                   << std::endl;
+    }
+}
+
+TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyGraphGpuBenchmark) {
+    for (int64_t gamma : {5, 8, 10, 16}) {
+        SCOPED_TRACE(gamma);
+        benchmarkBudgetedVerifyGraph(48, gamma);
     }
 }
 

@@ -556,6 +556,9 @@ GenerateRequestPB PrefillRpcServer::buildAllocateRequest(PrefillGenerateContext&
     GenerateRequestPB alloc_request;
     alloc_request.set_stage(RemoteStage::ALLOCATE);
     alloc_request.set_client_id(process_id_);
+    if (maga_init_params_.sp_config.dsparkNgramEnabled()) {
+        alloc_request.set_dspark_tail_verify_width(maga_init_params_.sp_config.verifyDraftWidth());
+    }
     alloc_request.set_request_id(prefill_context.request_id);
 
     GenerateInputPB* new_request = alloc_request.mutable_input();
@@ -664,6 +667,15 @@ void PrefillRpcServer::remoteAllocateResource(PrefillGenerateContext& prefill_co
     prefill_context.supports_prefill_completion = false;
     CLIENT_GRPC_RET_IF_ERROR(
         prefill_context, client_stream->Read(&allocate_response), ErrorCode::REMOTE_ALLOCATE_RESOURCE_READ_FAILED);
+    if (allocate_response.dspark_tail_verify_width() != alloc_request.dspark_tail_verify_width()) {
+        prefill_context.setRetryable(false);
+        setContextError(prefill_context,
+                        ErrorInfo(ErrorCode::INVALID_PARAMS,
+                                  "P/D DSpARK tail verification width mismatch: prefill="
+                                      + std::to_string(alloc_request.dspark_tail_verify_width())
+                                      + ", decode=" + std::to_string(allocate_response.dspark_tail_verify_width())));
+        return;
+    }
     prefill_context.supports_prefill_completion = allocate_response.supports_prefill_completion();
     if (prefillTraceLogEnabled() && allocate_response.has_error_info()
         && allocate_response.error_info().error_code() != 0) {
@@ -703,6 +715,9 @@ void PrefillRpcServer::remoteLoadCacheStart(PrefillGenerateContext& prefill_cont
     load_request.set_request_id(prefill_context.request_id);
     load_request.set_start_time(currentTimeUs());
     start_time_us = currentTimeUs();
+    if (maga_init_params_.runtime_config.fifo_scheduler_config.prefill_async_scheduling) {
+        prefill_context.stat_info.remote_load_cache_write_start_us = start_time_us;
+    }
     CLIENT_GRPC_RET_IF_ERROR(
         prefill_context, prefill_context.client_stream->Write(load_request), ErrorCode::REMOTE_LOAD_KV_CACHE_FAILED);
     prefill_context.stat_info.remote_load_cache_write_request_rt_us += currentTimeUs() - start_time_us;
@@ -1112,8 +1127,15 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
         parent_span->SetAttribute("rtp_llm.prefill.load_worker_start_us", time_info.can_run_time_us);
         parent_span->SetAttribute("rtp_llm.prefill.load_issued_us", time_info.loading_cache_start_time_us);
         parent_span->SetAttribute("rtp_llm.prefill.ready_us", time_info.kv_ready_time_us);
-        if (time_info.prefill_early_prepare_done_us > 0) {
-            parent_span->SetAttribute("rtp_llm.prefill.candidate_join_us", time_info.prefill_early_prepare_done_us);
+        if (time_info.prefill_ready_publish_us > 0) {
+            parent_span->SetAttribute("rtp_llm.prefill.ready_publish_us", time_info.prefill_ready_publish_us);
+        }
+        if (time_info.prefill_candidate_join_us > 0) {
+            parent_span->SetAttribute("rtp_llm.prefill.candidate_join_us", time_info.prefill_candidate_join_us);
+        }
+        if (prefill_context.stat_info.remote_load_cache_write_start_us > 0) {
+            parent_span->SetAttribute("rtp_llm.prefill.pd_load_send_start_us",
+                                      prefill_context.stat_info.remote_load_cache_write_start_us);
         }
         parent_span->SetAttribute("rtp_llm.prefill.claim_us", time_info.prefill_dispatch_time_us);
         parent_span->SetAttribute("rtp_llm.prefill.forward_submit_us", time_info.prefill_forward_time_us);
@@ -1130,8 +1152,13 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
         phase_timing.request_id                    = prefill_context.request_id;
         phase_timing.scheduler_enqueue_time_us     = time_info.scheduler_enqueue_time_us;
         phase_timing.can_run_time_us               = time_info.can_run_time_us;
+        phase_timing.prefill_pipeline = time_info.prefill_pipeline;
+        phase_timing.prefill_only = time_info.prefill_only;
+        phase_timing.prefill_load_admission_time_us = time_info.prefill_load_admission_time_us;
         phase_timing.kv_ready_time_us              = time_info.kv_ready_time_us;
         phase_timing.prefill_early_prepare_done_us = time_info.prefill_early_prepare_done_us;
+        phase_timing.prefill_ready_publish_us = time_info.prefill_ready_publish_us;
+        phase_timing.prefill_candidate_join_us = time_info.prefill_candidate_join_us;
         phase_timing.prefill_previous_release_us   = time_info.prefill_previous_release_us;
         phase_timing.prefill_dispatch_time_us      = time_info.prefill_dispatch_time_us;
         phase_timing.prefill_forward_time_us       = time_info.prefill_forward_time_us;

@@ -1,12 +1,14 @@
 """Incremental V4.1 recipe protocol parser, implemented entirely in Python.
 
-The state/action mapping follows deepseek-recipe 8cadfede, stream/state_machine.rs
-and processor.rs. The accompanying v41_recipe.LICENSE contains the MIT notice.
-Input is decoded Unicode; the renderer retains RTP's token/UTF-8 normalizer.
+Marker matching follows deepseek-recipe 0.2.0, stream/output_parser.rs,
+including the origin of each marker segment. The accompanying v41_recipe.LICENSE
+contains the MIT notice.
 """
 
 import json
 from dataclasses import dataclass
+
+DSML = "｜DSML｜"
 
 
 @dataclass(frozen=True)
@@ -30,8 +32,9 @@ class V41StreamParser:
         self.json_output = json_output
         self.stop = tuple(value for value in stop if value)
         self.stage = "tools" if force_tools else "reasoning" if thinking else "content"
-        self.leading = True
+        self.leading = self.stage in ("content", "reasoning")
         self.pending = ""
+        self.pending_kinds = []
         self.tool_name = ""
         self.tool_index = -1
         self.stopped = False
@@ -43,8 +46,15 @@ class V41StreamParser:
         self.branches = []
         self.action = "skip"
 
-        def add(pattern, stage, action="skip", newlines=False):
-            self.branches.append((pattern, stage, action, newlines))
+        def add(pattern, stage, action="skip", newlines=False, special=None):
+            kinds = [False] * len(pattern)
+            if special is not None:
+                start = pattern.index(special)
+                kinds[start : start + len(special)] = [True] * len(special)
+            self.branches.append((pattern, kinds, stage, action, newlines))
+
+        def dsml(prefix, suffix, stage, action="skip", newlines=False):
+            add(f"{prefix}{DSML}{suffix}", stage, action, newlines, special=DSML)
 
         def stops():
             for value in self.stop:
@@ -52,7 +62,7 @@ class V41StreamParser:
 
         def tools():
             if self.parse_tools:
-                add("<\uff5cDSML\uff5c", "tools", newlines=True)
+                dsml("<", "", "tools", newlines=True)
 
         if self.stage == "content":
             if self.json_output:
@@ -65,7 +75,7 @@ class V41StreamParser:
                 stops()
                 self.action = "content"
             tools()
-            add("</think>", "content_nonleading")
+            add("</think>", "content_nonleading", special="</think>")
         elif self.stage == "json":
             stops()
             add("\n```", "json_done")
@@ -75,19 +85,19 @@ class V41StreamParser:
             self.action = "space"
         elif self.stage == "reasoning":
             tools()
-            add("</think>", "content", newlines=True)
+            add("</think>", "content", newlines=True, special="</think>")
             self.action = "reasoning"
         elif self.stage == "tools":
             add('invoke name="', "name", "begin")
-            add("</\uff5cDSML\uff5c calls>", "finished")
-            add("</\uff5cDSML\uff5ctool_calls>", "finished")
+            dsml("</", " calls>", "finished")
+            dsml("</", "tool_calls>", "finished")
         elif self.stage == "name":
             add('"', "arguments_first", "name_end")
             self.action = "name"
         elif self.stage in ("arguments_first", "arguments"):
             first = self.stage == "arguments_first"
             add("parameter name=", "parameter_name", "arg:{" if first else "arg:, ")
-            add("</\uff5cDSML\uff5c", "tools", "arg:{}" if first else "arg:}")
+            dsml("</", "", "tools", "arg:{}" if first else "arg:}")
         elif self.stage == "parameter_name":
             add(" ", "parameter_type", "arg:: ")
             self.action = "argument"
@@ -96,7 +106,7 @@ class V41StreamParser:
             add('false">', "value")
         elif self.stage in ("string_value", "value"):
             string = self.stage == "string_value"
-            add("</\uff5cDSML\uff5c", "arguments", 'arg:"' if string else "skip")
+            dsml("</", "", "arguments", 'arg:"' if string else "skip")
             self.action = "string" if string else "argument"
 
     def _transition(self, stage):
@@ -134,11 +144,17 @@ class V41StreamParser:
         if action != "skip":
             self.last_space = action == "space"
 
+    def _matches(self, pattern, kinds, length):
+        return self.pending.endswith(pattern[:length]) and all(
+            actual is None or actual == expected
+            for actual, expected in zip(self.pending_kinds[-length:], kinds)
+        )
+
     def _retained_length(self):
         keep = 0
-        for pattern, _, _, newlines in self.branches:
+        for pattern, kinds, _, _, newlines in self.branches:
             length = min(len(pattern) - 1, len(self.pending))
-            while length and not self.pending.endswith(pattern[:length]):
+            while length and not self._matches(pattern, kinds, length):
                 length -= 1
             if newlines:
                 end = len(self.pending) - length
@@ -149,20 +165,18 @@ class V41StreamParser:
             keep = max(keep, length)
         return keep
 
-    def feed(self, text: str) -> list[ProtocolDelta]:
+    def feed(self, text: str, *, is_special: bool | None = None) -> list[ProtocolDelta]:
+        """Feed one decoded piece. Text without token provenance matches by spelling."""
         if self.closed:
             raise ValueError("cannot feed a finished V4.1 parser")
         result = []
         for char in text:
             if self.stage == "finished":
                 break
-            if self.leading and self.stage in ("content", "reasoning"):
-                if char == "\n":
-                    continue
-                self.leading = False
             self.pending += char
-            for pattern, stage, action, newlines in self.branches:
-                if not self.pending.endswith(pattern):
+            self.pending_kinds.append(is_special)
+            for pattern, kinds, stage, action, newlines in self.branches:
+                if not self._matches(pattern, kinds, len(pattern)):
                     continue
                 start = len(self.pending) - len(pattern)
                 if newlines:
@@ -171,13 +185,22 @@ class V41StreamParser:
                 self._emit(self.action, self.pending[:start], result)
                 self._emit(action, self.pending[start:], result)
                 self.pending = ""
+                self.pending_kinds.clear()
                 self._transition(stage)
                 break
             else:
+                # Literal branches (including a newline stop) take priority
+                # over the recipe's leading-newline rule.
+                if self.leading and char == "\n":
+                    self.pending = ""
+                    self.pending_kinds.clear()
+                    continue
+                self.leading = False
                 keep = self._retained_length()
                 emit = len(self.pending) - keep
                 self._emit(self.action, self.pending[:emit], result)
                 self.pending = self.pending[emit:]
+                del self.pending_kinds[:emit]
         return self._merge(result)
 
     def finish(self) -> list[ProtocolDelta]:
@@ -187,6 +210,7 @@ class V41StreamParser:
         result = []
         self._emit(self.action, self.pending, result)
         self.pending = ""
+        self.pending_kinds.clear()
         return self._merge(result)
 
     def finish_reason(self, backend_reason=None):

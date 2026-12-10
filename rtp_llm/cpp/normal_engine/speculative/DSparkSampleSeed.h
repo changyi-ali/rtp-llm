@@ -58,5 +58,13 @@ dsparkRejectionUniformAt(uint64_t sequence_seed, int64_t round_base_position, in
                dsparkUniformAt(sequence_seed, kDSparkTargetSeedNamespace, round_base_position + slot);
 }
 
+// After a rollback, the next block can inspect absolute positions that already
+// influenced the previous decision. Give each round and slot its own draw.
+inline float dsparkBlockUniformAt(uint64_t sequence_seed, int64_t round_base_position, int64_t slot) {
+    constexpr uint64_t kBlockNamespace = 0x626c6f636bULL;
+    const auto         round_seed      = dsparkSeedAt(sequence_seed, kBlockNamespace, round_base_position);
+    return dsparkUniformAt(round_seed, 0, slot);
+}
+
 }  // namespace speculative
 }  // namespace rtp_llm

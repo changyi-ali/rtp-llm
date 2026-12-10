@@ -796,17 +796,24 @@ public:
 
 private:
     bool isConfigValid() const {
-        if (!config_.publish_cache_events) {
+        if (!reporter_ || context_.instance_group.empty() || context_.instance_id.empty()
+            || context_.host_ip_port.empty()) {
+            return false;
+        }
+        if (!context_.register_instance_request.empty()) {
             rapidjson::Document request;
             request.Parse(context_.register_instance_request.c_str());
-            return reporter_ && !context_.instance_group.empty() && !context_.instance_id.empty()
-                   && !context_.host_ip_port.empty() && !request.HasParseError() && request.IsObject()
-                   && request.HasMember("instance_id") && request["instance_id"].IsString()
-                   && context_.instance_id == request["instance_id"].GetString()
-                   && request.HasMember("instance_group") && request["instance_group"].IsString()
-                   && context_.instance_group == request["instance_group"].GetString()
-                   && request.HasMember("location_spec_infos") && request["location_spec_infos"].IsArray()
-                   && !request["location_spec_infos"].Empty();
+            if (request.HasParseError() || !request.IsObject() || !request.HasMember("instance_id")
+                || !request["instance_id"].IsString() || context_.instance_id != request["instance_id"].GetString()
+                || !request.HasMember("instance_group") || !request["instance_group"].IsString()
+                || context_.instance_group != request["instance_group"].GetString()
+                || !request.HasMember("location_spec_infos") || !request["location_spec_infos"].IsArray()
+                || request["location_spec_infos"].Empty()) {
+                return false;
+            }
+        }
+        if (!config_.publish_cache_events) {
+            return !context_.register_instance_request.empty();
         }
         for (auto it = context_.specs.begin(); it != context_.specs.end(); ++it) {
             if (it->name.empty() || it->location_uri.empty()
@@ -814,8 +821,7 @@ private:
                 return false;
             }
         }
-        return reporter_ && snapshot_reporter_ && snapshot_provider_ && !context_.instance_group.empty()
-               && !context_.instance_id.empty() && !context_.host_ip_port.empty() && !context_.model_name.empty()
+        return snapshot_reporter_ && snapshot_provider_ && !context_.model_name.empty()
                && !context_.dtype.empty() && context_.block_size_tokens > 0 && !context_.specs.empty()
                && config_.snapshot_interval_ms > 0;
     }

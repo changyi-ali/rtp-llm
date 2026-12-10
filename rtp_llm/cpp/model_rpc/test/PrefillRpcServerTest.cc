@@ -419,6 +419,82 @@ TEST_F(PrefillRpcServerTest, AllocateNegotiatesPrefillCompletionPerAttempt) {
     }
 }
 
+TEST_F(PrefillRpcServerTest, vitQueueFullCancelsDecodeWaitingForKvAndPreservesError) {
+    class WaitingDecode final: public RpcService::Service {
+    public:
+        grpc::Status RemoteGenerate(grpc::ServerContext*                                            ctx,
+                                    grpc::ServerReaderWriter<GenerateOutputsPB, GenerateRequestPB>* rpc) override {
+            GenerateRequestPB load;
+            if (!rpc->Read(&load) || !rpc->Write(GenerateOutputsPB{})) {
+                return grpc::Status(grpc::StatusCode::INTERNAL, "missing load request");
+            }
+            // Like a KV load, this wait is independent of the client's write side.
+            while (!ctx->IsCancelled()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return grpc::Status::OK;
+        }
+    } decode;
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&decode);
+    auto server = builder.BuildAndStart();
+    ASSERT_TRUE(server);
+
+    GenerateInputPB request;
+    auto            context = makeContext(&request);
+    context->stub           = RpcService::NewStub(server->InProcessChannel(grpc::ChannelArguments{}));
+    context->client_context = std::make_shared<grpc::ClientContext>();
+    context->client_context->set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    context->client_stream = context->stub->RemoteGenerate(context->client_context.get());
+    ASSERT_TRUE(context->client_stream->Write(GenerateRequestPB{}));
+    GenerateOutputsPB ack;
+    ASSERT_TRUE(context->client_stream->Read(&ack));
+
+    TestPrefillRpcServer prefill;
+    context->stream_ = makeWaitingStream();
+    context->stream_->reportError(ErrorCode::CONCURRENCY_LIMIT_ERROR, "ViT queue is full");
+    prefill.pollLocalOutput(*context);
+    context->stream_.reset();
+
+    EXPECT_EQ(context->closeGrpcStream().error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_EQ(context->error_status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    ErrorDetailsPB details;
+    ASSERT_TRUE(details.ParseFromString(context->error_status.error_details()));
+    EXPECT_EQ(details.error_code(), static_cast<int64_t>(ErrorCode::CONCURRENCY_LIMIT_ERROR));
+    EXPECT_NE(details.error_message().find("ViT queue is full"), std::string::npos);
+    context->markRpcHandlingCompleted();
+}
+
+TEST_F(PrefillRpcServerTest, TailExtensionRequiresDecodeToAcknowledgeTheSameWidth) {
+    TestDecodeRpcServer legacy_decode(false);
+    ASSERT_TRUE(legacy_decode.start());
+    GenerateInputPB request;
+    request.set_request_id(42);
+    request.add_token_ids(1);
+    auto context    = makeContext(&request);
+    auto connection = resource_.rpc_pool.getReadyConnection("127.0.0.1:" + std::to_string(legacy_decode.listenPort()),
+                                                            std::chrono::seconds(1));
+    ASSERT_TRUE(connection.ok());
+    context->grpc_connection = *connection;
+    TestPrefillRpcServer server;
+    auto&                cfg              = server.maga_init_params_.sp_config;
+    cfg.type                              = SP_TYPE_DSPARK;
+    cfg.gen_num_per_cycle                 = 5;
+    cfg.sp_dspark_confidence_mode         = "bounded";
+    cfg.sp_dspark_verify_mode             = "packed";
+    cfg.sp_dspark_verify_budget           = 3.4;
+    cfg.sp_dspark_ngram_mode              = "tail_extend";
+    cfg.sp_dspark_verify_max_draft_tokens = 16;
+    EXPECT_EQ(server.buildAllocateRequest(*context).dspark_tail_verify_width(), 16u);
+    cfg.sp_dspark_ngram_mode          = "hybrid_both";
+    cfg.sp_dspark_ngram_branch_policy = "latest";
+    EXPECT_EQ(server.buildAllocateRequest(*context).dspark_tail_verify_width(), 16u);
+    server.remoteAllocateResourceForTest(*context);
+    EXPECT_EQ(context->error_info.code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_NE(context->error_info.ToString().find("prefill=16, decode=0"), std::string::npos);
+    context->closeGrpcStream();
+}
+
 TEST_F(PrefillRpcServerTest, waitStreamBeforeRunUsesEachServerTimeout) {
     TestPrefillRpcServer first_server;
     first_server.setPrefillMaxWaitTimeoutForTest(1);

@@ -68,6 +68,9 @@ public:
     void setCapacityChangeCallback(std::function<void()> callback);
 
     const std::string&  poolName() const;
+    double              configuredFrozenAbortLowerRatio() const noexcept {
+        return config_->frozen_block_abort_lower_ratio;
+    }
     virtual std::string debugString() const;
     virtual size_t      blockSizeBytes() const = 0;
 
@@ -100,6 +103,18 @@ public:
     // Number of distinct blocks carrying at least one tree reference of this type.
     size_t referencedBlocksNum(BlockTreeRefType ref_type) const;
 
+    struct FrozenHeadroomSnapshot {
+        size_t frozen_blocks{0};
+        size_t unfrozen_reserved{0};
+        size_t unfrozen_candidates{0};
+    };
+
+    // Atomically reads the physical FROZEN block count together with how many
+    // blocks in `reserved` and `new_candidates` are currently unfrozen.
+    // Caller provides deduplicated, mutually disjoint lists; invalid indices are skipped.
+    FrozenHeadroomSnapshot frozenHeadroomSnapshot(const BlockIdList& reserved,
+                                                  const BlockIdList& new_candidates) const;
+
     bool validBlock(BlockIdxType block) const;
     bool isAllocated(BlockIdxType block) const;
 
@@ -126,12 +141,19 @@ protected:
     }
 
     template<typename Validator, typename Mutator>
-    void mutateAllocatedBlocks(const BlockIdList& blocks, Validator&& validate, Mutator&& mutate) {
+    void mutateAllocatedBlocks(const BlockIdList& blocks,
+                               Validator&&        validate,
+                               Mutator&&          mutate,
+                               bool*              committed = nullptr) {
         std::function<void()> notify;
+        bool                  capacity_grew = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             checkInitializedNoLock();
             if (blocks.empty()) {
+                if (committed) {
+                    *committed = true;
+                }
                 return;
             }
             checkUniqueBlocksNoLock(blocks);
@@ -139,16 +161,24 @@ protected:
                 checkAllocatedNoLock(block);
                 validate(block);
             }
+            if (committed) {
+                reserveReleasedBlocksNoLock(blocks.size());
+                notify = capacity_change_callback_;
+            }
             const auto free_before      = availableFreeBlocksNoLock();
             const auto available_before = available_blocks_num_;
             for (const auto block : blocks) {
                 mutate(block);
             }
-            if (availableFreeBlocksNoLock() > free_before || available_blocks_num_ > available_before) {
+            if (committed) {
+                *committed = true;
+            }
+            capacity_grew = availableFreeBlocksNoLock() > free_before || available_blocks_num_ > available_before;
+            if (!committed && capacity_grew) {
                 notify = capacity_change_callback_;
             }
         }
-        if (notify) {
+        if (capacity_grew && notify) {
             notify();
         }
     }
@@ -158,7 +188,13 @@ protected:
     size_t                     availableFreeBlocksNoLock() const;
     TreeReferenceStats         treeReferenceStatsNoLock() const;
     void                       reserveReleasedBlocksNoLock(size_t additional) {
-        released_blocks_.reserve(released_blocks_.size() + additional);
+        const size_t needed = released_blocks_.size() + additional;
+        if (needed > released_blocks_.capacity()) {
+            const size_t cap     = totalBlocksNumNoLock();
+            const size_t cur_cap = released_blocks_.capacity();
+            const size_t grown   = cur_cap == 0 ? std::min<size_t>(cap, 16) : (cur_cap > cap / 2 ? cap : cur_cap * 2);
+            released_blocks_.reserve(std::max(needed, std::min(cap, grown)));
+        }
     }
     void reserveAllReleasedBlocksNoLock() {
         released_blocks_.reserve(totalBlocksNumNoLock());

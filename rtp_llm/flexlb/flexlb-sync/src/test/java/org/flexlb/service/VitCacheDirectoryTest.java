@@ -1,5 +1,6 @@
 package org.flexlb.service;
 
+import io.grpc.Context;
 import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.netty.NettyServerBuilder;
@@ -32,6 +33,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -549,6 +552,32 @@ class VitCacheDirectoryTest {
         for (String key : List.of("hash", "gpu", "cpu")) {
             assertEquals(a.getIp(), selector.select(context(key), null).getServerIp());
         }
+    }
+
+    @Test
+    void workerPollsShareTheRefreshContextEvenWhenStartedByAnotherRpcCallback() throws Exception {
+        for (int i = 3; i <= 8; i++) {
+            var worker = worker("10.0.0." + i, "one");
+            live.put(worker.getIpPort(), worker);
+        }
+        var startedIn = new ArrayList<Context>();
+        var response = new CompletableFuture<CacheStatusPB>();
+        when(grpc.getMultimodalCacheStatusAsync(any(), eq(8001), any(), eq(2000L))).thenAnswer(call -> {
+            startedIn.add(Context.current());
+            return response;
+        });
+
+        var scope = Context.<String>key("scope");
+        var refreshContext = Context.current().withValue(scope, "refresh");
+        var refresh = refreshContext.call(() -> directory.refreshSnapshots(List.copyOf(live.values())).toFuture());
+        assertEquals(4, startedIn.size());
+        refreshContext.withValue(scope, "completed-rpc").run(() -> response.complete(
+                CacheStatusPB.newBuilder().setMultimodalCache(
+                        MultimodalCacheStatusPB.newBuilder().setWorkerInstance("vit")).build()));
+
+        refresh.get(1, TimeUnit.SECONDS);
+        assertEquals(Collections.nCopies(live.size(), refreshContext), startedIn);
+        live.values().forEach(worker -> assertNotNull(directory.snapshotFor(worker)));
     }
 
     @Test

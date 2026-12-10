@@ -8,8 +8,8 @@
 # cuda13 stack is validated against transformers 5.x; the upstream wheels in
 # this set declare an older range, so the version is forced via override.
 transformers==5.2.0
-# DeepEP 2.1.0 requires NCCL >=2.30.4
-nvidia-nccl-cu13==2.30.4
+# NCCL 2.32.6 fixes a use-after-free in RAS peer updates.
+nvidia-nccl-cu13==2.32.6
 # NVSHMEM 3.5.19 fixes RoCE IBGDA DCT address-handle initialization
 nvidia-nvshmem-cu13==3.5.19
 # CCCL 13.2.86 matches the CUDA 13.2 toolkit the cu13 stack is built against

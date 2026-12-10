@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.config.py_config_modules import (
@@ -17,6 +18,7 @@ from rtp_llm.config.py_config_modules import (
     RenderConfig,
 )
 from rtp_llm.frontend.frontend_server import FrontendServer
+from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
 from rtp_llm.openai.api_datatype import ChatCompletionRequest
 from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
 from rtp_llm.openai.renderers.basic_renderer import BasicRenderer
@@ -37,27 +39,14 @@ from rtp_llm.openai.renderers.v41_recipe import (
 )
 from rtp_llm.utils.base_model_datatypes import AuxInfo, GenerateOutput, GenerateOutputs
 
-
-class CharacterTokenizer:
-    def encode(self, text, **kwargs):
-        return [ord(char) for char in text]
-
-    def decode(self, ids, **kwargs):
-        return "".join(chr(value) for value in ids)
-
-    def tokenize(self, text):
-        return list(text)
-
-    def convert_tokens_to_ids(self, text):
-        return ord(text) if len(text) == 1 else None
-
-    def __len__(self):
-        return 1114112
+LOOKUP_TOOL = {
+    "type": "function",
+    "function": {"name": "lookup", "description": "", "parameters": {"type": "object"}},
+}
 
 
 def make_renderer():
     renderer = DeepseekV41Renderer.__new__(DeepseekV41Renderer)
-    renderer.tokenizer = CharacterTokenizer()
     vocabulary = {
         text: index
         for index, text in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))
@@ -67,12 +56,16 @@ def make_renderer():
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
     backend.add_special_tokens([*specials, IMAGE_PLACEHOLDER])
+    renderer.tokenizer = BaseTokenizer.__new__(BaseTokenizer)
+    renderer.tokenizer.tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, eos_token=EOS, clean_up_tokenization_spaces=False
+    )
     renderer.prompt_tokenizer = PromptTokenizer(backend)
     renderer.think_mode = False
     renderer.generate_env_config = GenerateEnvConfig()
     renderer.think_start_tag = "<think>"
     renderer.think_end_tag = "</think>"
-    renderer.eos_token_id = 0
+    renderer.eos_token_id = renderer.tokenizer.eos_token_id
     renderer.max_seq_len = 1048576
     renderer.extra_stop_words = []
     renderer.extra_stop_word_ids_list = []
@@ -88,11 +81,11 @@ def make_endpoint(renderer):
     endpoint.model_name = "deepseek_v41"
     endpoint.tokenizer = renderer.tokenizer
     endpoint.stop_words_str_list = []
-    endpoint.stop_words_id_list = [[0]]
+    endpoint.stop_words_id_list = [[renderer.eos_token_id]]
     endpoint.generate_env_config = GenerateEnvConfig()
     endpoint.template_renderer = BasicRenderer(
         renderer.tokenizer,
-        RendererParams("deepseek_v41", 1048576, 0, []),
+        RendererParams("deepseek_v41", 1048576, renderer.eos_token_id, []),
         endpoint.generate_env_config,
         RenderConfig(),
     )
@@ -159,7 +152,7 @@ class EndpointConfigTest(unittest.TestCase):
         self.assertNotIn(self.renderer.tokenizer.encode("STOP"), config.stop_words_list)
         self.assertIn("engine_stop", config.stop_words_str)
         self.assertIn("explicit_engine_stop", config.stop_words_str)
-        self.assertIn([0], config.stop_words_list)
+        self.assertIn([self.renderer.eos_token_id], config.stop_words_list)
         self.assertEqual(req.model_dump(), before)
 
     def test_engine_thinking_matches_prompt_and_parser(self):
@@ -201,7 +194,7 @@ class EndpointConfigTest(unittest.TestCase):
         self.assertTrue(config.end_think_token_ids)
         self.assertIsNone(config.structural_tag)
         self.assertIsNone(config.json_schema)
-        self.assertIn([0], config.stop_words_list)
+        self.assertIn([self.renderer.eos_token_id], config.stop_words_list)
 
     def test_disabled_processor_keeps_explicit_response_format(self):
         self.endpoint.generate_env_config.enable_think_processor = False
@@ -374,10 +367,10 @@ class EndpointAsyncPreparationTest(unittest.IsolatedAsyncioTestCase):
                         if is_sse and index:
                             await continue_sse.wait()
                         check_loop()
-                        ids = [ord(char) for char in chunk]
+                        ids = renderer.tokenizer.encode(chunk)
                         finished = index == len(chunks) - 1
                         if finished:
-                            ids.append(0)
+                            ids.append(renderer.eos_token_id)
                         count += len(ids)
                         yield GenerateOutputs(
                             generate_outputs=[
@@ -499,7 +492,9 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
                     yield GenerateOutputs(
                         generate_outputs=[
                             GenerateOutput(
-                                output_ids=torch.tensor([[ord(char) for char in "ok"]]),
+                                output_ids=torch.tensor(
+                                    [renderer.tokenizer.encode("ok")]
+                                ),
                                 finished=True,
                                 aux_info=AuxInfo(input_len=5, output_len=2),
                             )
@@ -574,7 +569,9 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
                     yield GenerateOutputs(
                         generate_outputs=[
                             GenerateOutput(
-                                output_ids=torch.tensor([[ord(char) for char in text]]),
+                                output_ids=torch.tensor(
+                                    [endpoint.tokenizer.encode(text)]
+                                ),
                                 finished=True,
                                 aux_info=AuxInfo(input_len=5, output_len=len(text)),
                             )
@@ -622,7 +619,7 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
         endpoint.model_type = "deepseek_v41"
         endpoint.tokenizer = renderer.tokenizer
         endpoint.stop_words_str_list = []
-        endpoint.stop_words_id_list = [[0]]
+        endpoint.stop_words_id_list = [[renderer.eos_token_id]]
         endpoint.generate_env_config = GenerateEnvConfig()
         req = request(stream=False, stop="STOP", extra_configs={"is_streaming": False})
         before = req.model_dump()
@@ -644,7 +641,7 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
                                 generate_outputs=[
                                     GenerateOutput(
                                         output_ids=torch.tensor(
-                                            [[ord(char) for char in chunk]]
+                                            [renderer.tokenizer.encode(chunk)]
                                         ),
                                         finished=False,
                                         aux_info=AuxInfo(
@@ -668,9 +665,18 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(complete.usage.completion_tokens, len("answer STOP"))
         self.assertEqual(req.model_dump(), before)
 
-    async def _render(self, text, req, *, chunk_size=1, max_tokens=10000, eos=True):
+    async def _render(
+        self, output, req, *, chunk_size=1, max_tokens=10000, eos=True, engine_stops=()
+    ):
+        renderer = make_renderer()
         closed = []
-        ids = [ord(char) for char in text] + ([0] if eos else [])
+        ids = (
+            renderer.tokenizer.encode(output)
+            if isinstance(output, str)
+            else list(output)
+        )
+        if eos:
+            ids.append(renderer.eos_token_id)
 
         async def source():
             try:
@@ -691,10 +697,14 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
                 closed.append(True)
 
         frames = []
-        async for frame in make_renderer().render_response_stream(
+        async for frame in renderer.render_response_stream(
             source(),
             req,
-            GenerateConfig(is_streaming=req.stream, max_new_tokens=max_tokens),
+            GenerateConfig(
+                is_streaming=req.stream,
+                max_new_tokens=max_tokens,
+                stop_words_str=list(engine_stops),
+            ),
         ):
             frames.append(frame)
         self.assertEqual(closed, [True])
@@ -761,10 +771,123 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertRegex(calls[0]["id"], r"^call_[a-f0-9]{32}_0$")
 
+    async def test_dsml_boundaries_follow_generated_ids(self):
+        renderer = make_renderer()
+        encode = renderer.tokenizer.encode
+        plain = renderer.prompt_tokenizer.plain_tokenizer
+        opener = f'<{DSML} calls><{DSML} invoke name="lookup">'
+        parameter = f'<{DSML} parameter name="value" string="true">'
+        closer = f"</{DSML} parameter></{DSML} invoke></{DSML} calls>"
+        value = f"中文</{DSML} parameter>尾"
+        ids = (
+            plain.encode(opener).ids
+            + encode(opener + parameter)
+            + plain.encode(value).ids
+            + encode(closer)
+        )
+        self.assertEqual(
+            renderer.tokenizer.decode(ids), opener * 2 + parameter + value + closer
+        )
+        for thinking in (False, True):
+            for streaming in (False, True):
+                req = request(
+                    stream=streaming,
+                    thinking={"type": "enabled" if thinking else "disabled"},
+                    tools=[LOOKUP_TOOL],
+                )
+                for size in (1, 7, len(ids) + 1):
+                    with self.subTest(
+                        thinking=thinking, streaming=streaming, size=size
+                    ):
+                        final, content, reasoning, calls = await self._render(
+                            ids, req, chunk_size=size
+                        )
+                        self.assertEqual(
+                            (content, reasoning),
+                            ("", opener) if thinking else (opener, ""),
+                        )
+                        self.assertEqual(final.choices[0].finish_reason, "tool_calls")
+                        self.assertEqual(list(calls), [0])
+                        self.assertEqual(calls[0]["name"], "lookup")
+                        self.assertEqual(
+                            json.loads(calls[0]["arguments"]), {"value": value}
+                        )
+
+    async def test_orphan_dsml_closers_and_literal_think_end_remain_in_reasoning(self):
+        renderer = make_renderer()
+        orphan = f"</{DSML} parameter>\n</{DSML} invoke>\n</{DSML} calls>"
+        literal = "说明 </think> 后继续"
+        ids = (
+            renderer.tokenizer.encode(orphan)
+            + renderer.prompt_tokenizer.plain_tokenizer.encode(literal).ids
+            + renderer.tokenizer.encode("</think>完成")
+        )
+        for streaming in (False, True):
+            req = request(
+                stream=streaming,
+                thinking={"type": "enabled"},
+                tools=[LOOKUP_TOOL],
+            )
+            for size in (1, 7, len(ids) + 1):
+                with self.subTest(streaming=streaming, size=size):
+                    final, content, reasoning, calls = await self._render(
+                        ids,
+                        req,
+                        chunk_size=size,
+                        # Buffer the delimiter temporarily as an engine stop prefix.
+                        engine_stops=("</think>STOP",),
+                    )
+                    self.assertEqual(
+                        (content, reasoning, calls), ("完成", orphan + literal, {})
+                    )
+                    self.assertEqual(final.choices[0].finish_reason, "stop")
+
+    async def test_incomplete_utf8_before_special_token(self):
+        renderer = make_renderer()
+        incomplete = renderer.tokenizer.encode("中")[:-1]
+        self.assertEqual(renderer.tokenizer.decode(incomplete), "\ufffd")
+        ids = incomplete + renderer.tokenizer.encode("</think>answer")
+        for streaming in (False, True):
+            for size in (1, len(ids) + 1):
+                with self.subTest(streaming=streaming, size=size):
+                    _, content, reasoning, _ = await self._render(
+                        ids,
+                        request(stream=streaming, thinking={"type": "enabled"}),
+                        chunk_size=size,
+                    )
+                    self.assertEqual((reasoning, content), ("\ufffd", "answer"))
+
+    async def test_incomplete_utf8_at_eof_preserves_decodable_prefix(self):
+        tokenizer = make_renderer().tokenizer
+        ids = tokenizer.encode("ok") + tokenizer.encode("中")[:-1]
+        for streaming in (False, True):
+            for size in (1, len(ids) + 1):
+                with self.subTest(streaming=streaming, size=size):
+                    _, content, _, _ = await self._render(
+                        ids, request(stream=streaming), chunk_size=size
+                    )
+                    self.assertEqual(content, "ok")
+
+    async def test_engine_stop_trims_visible_pieces_before_protocol_parsing(self):
+        text = "reason</think>STOPhidden"
+        for stop, expected in (("</think>STOP", "reason"), ("think>", "reason</")):
+            for streaming, size in ((True, 1), (True, 7), (False, 100)):
+                with self.subTest(stop=stop, streaming=streaming, size=size):
+                    final, content, reasoning, calls = await self._render(
+                        text,
+                        request(stream=streaming, thinking={"type": "enabled"}),
+                        chunk_size=size,
+                        engine_stops=(stop,),
+                    )
+                    self.assertEqual((reasoning, content, calls), (expected, "", {}))
+                    self.assertEqual(final.choices[0].finish_reason, "stop")
+
     async def test_usage_matches_recipe_without_invented_reasoning_token_counts(self):
         # Fixed recipe 8cadfede CompletionUsage reports total completion IDs;
         # response/schema.rs leaves completion_tokens_details unset.
+        tokenizer = make_renderer().tokenizer
         for text in ("reason</think>answer", "unfinished reasoning", "</think>answer"):
+            tokens = len(tokenizer.encode(text)) + 1
             for streaming in (True, False):
                 for size in (1, 7, 1000):
                     with self.subTest(text=text, streaming=streaming, size=size):
@@ -774,20 +897,23 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
                             chunk_size=size,
                         )
                         self.assertIsNone(final.usage.completion_tokens_details)
-                        self.assertEqual(final.usage.completion_tokens, len(text) + 1)
-                        self.assertEqual(final.usage.total_tokens, len(text) + 6)
+                        self.assertEqual(final.usage.completion_tokens, tokens)
+                        self.assertEqual(final.usage.total_tokens, tokens + 5)
                         self.assertEqual(final.usage.prompt_tokens, 5)
                         self.assertEqual(
                             final.usage.prompt_tokens_details.cached_tokens, 2
                         )
 
     async def test_pd_usage_preserves_prefill_reuse_without_decode_fallback(self):
+        renderer = make_renderer()
         for prefill_reuse in (343040, 0):
             for streaming in (True, False):
                 with self.subTest(prefill_reuse=prefill_reuse, streaming=streaming):
 
                     async def source():
-                        for index, token in enumerate((ord("a"), 0)):
+                        for index, token in enumerate(
+                            renderer.tokenizer.encode("a" + EOS)
+                        ):
                             yield GenerateOutputs(
                                 generate_outputs=[
                                     GenerateOutput(
@@ -807,7 +933,7 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
 
                     frames = [
                         frame
-                        async for frame in make_renderer().render_response_stream(
+                        async for frame in renderer.render_response_stream(
                             source(),
                             request(stream=streaming),
                             GenerateConfig(is_streaming=streaming),
@@ -836,6 +962,7 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final.usage.total_tokens, 10)
 
     async def test_errors_and_cancellation_release_source(self):
+        renderer = make_renderer()
         for exception in (RuntimeError("backend failed"), asyncio.CancelledError()):
             closed = []
 
@@ -844,7 +971,9 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
                     yield GenerateOutputs(
                         generate_outputs=[
                             GenerateOutput(
-                                output_ids=torch.tensor([[ord("a")]]),
+                                output_ids=torch.tensor(
+                                    [renderer.tokenizer.encode("a")]
+                                ),
                                 aux_info=AuxInfo(input_len=5, output_len=1),
                             )
                         ]
@@ -854,7 +983,7 @@ class EndpointStreamTest(unittest.IsolatedAsyncioTestCase):
                     closed.append(True)
 
             with self.assertRaises(type(exception)):
-                async for _ in make_renderer().render_response_stream(
+                async for _ in renderer.render_response_stream(
                     source(), request(stream=True), GenerateConfig(is_streaming=True)
                 ):
                     pass

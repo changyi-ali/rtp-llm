@@ -21,6 +21,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
@@ -28,6 +29,7 @@
 #include "rtp_llm/cpp/cache/CacheTier.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/PrefillCacheHitMetricsReporter.h"
+#include "rtp_llm/cpp/cache/SWACacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
 #ifdef RTP_LLM_USE_REMOTE_KV_CACHE
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/KVCMStorageBackend.h"
@@ -59,9 +61,9 @@ public:
 
 // Storage work never owns the KVCacheManager. Only an active page scan borrows
 // it; stopping the manager invalidates that borrow before tearing down pools.
-class DSparkPublicationManagerAccess {
+class DecodePublicationManagerAccess {
 public:
-    explicit DSparkPublicationManagerAccess(const KVCacheManager* manager): manager(manager) {}
+    explicit DecodePublicationManagerAccess(const KVCacheManager* manager): manager(manager) {}
     std::shared_mutex mutex;
     const KVCacheManager* manager;
 };
@@ -70,24 +72,22 @@ namespace {
 
 using DecodeFrozenPages = std::unordered_map<DeviceBlockPool*, std::unordered_set<BlockIdxType>>;
 
-void freezeDecodePage(DecodeFrozenPages& frozen, const DeviceBlockPoolPtr& pool, BlockIdxType block) noexcept {
-    // Ordinary request/endpoint pins still own these allocations. Failure to
-    // acquire native custody must not unwind and release uncovered pages.
-    if (pool && pool->isAllocated(block) && frozen[pool.get()].insert(block).second)
-        pool->freezeBlock(block, "Decode writer completion unknown; native FROZEN custody");
+void collectFreezeDecodePage(DecodeFrozenPages&           frozen,
+                             const DeviceBlockPoolPtr&    pool,
+                             BlockIdxType                 block,
+                             const std::function<void()>& freeze_hook) {
+    if (!pool || !pool->isAllocated(block)) return;
+    if (freeze_hook) freeze_hook();
+    frozen[pool.get()].insert(block);
 }
 
-void freezeDecodeEndpointPages(DecodeFrozenPages& frozen,
-                               const std::shared_ptr<const DecodeEndpoint>& endpoint) noexcept {
+void collectFreezeDecodeEndpointPages(DecodeFrozenPages&                           frozen,
+                                      const std::shared_ptr<const DecodeEndpoint>& endpoint,
+                                      const std::function<void()>&                 freeze_hook) {
     if (!endpoint) return;
     for (const auto& [tag, pages] : endpoint->pages)
         for (const auto& page : pages)
-            if (page && page->pin) freezeDecodePage(frozen, page->pool, page->block);
-    for (const auto& entry : endpoint->full_prefixes) {
-        for (auto segment = entry.second.get(); segment; segment = segment->previous.get())
-            for (const auto& page : segment->suffix)
-                freezeDecodePage(frozen, page->pool, page->block);
-    }
+            if (page && page->pin) collectFreezeDecodePage(frozen, page->pool, page->block, freeze_hook);
 }
 
 void notifyAllocationChangeState(const std::shared_ptr<KVCacheAllocationWaitState>& state) {
@@ -255,7 +255,7 @@ void reportCacheOperation(const kmonitor::MetricsReporterPtr&          metrics_r
     metrics_reporter->report<RtpLLMCacheOperationMetrics, RtpLLMCacheOperationMetricsCollector>(nullptr, &collector);
 }
 
-struct DSparkPublicationWork {
+struct DecodePublicationWork {
     struct Row {
         DeviceBlockPoolPtr pool;
         const BlockIndicesType* blocks;
@@ -271,7 +271,7 @@ struct DSparkPublicationWork {
     std::atomic<int64_t> free_latency_us{0};
     std::atomic<int> pending_free_phases{1};
 
-    ~DSparkPublicationWork() {
+    ~DecodePublicationWork() {
         releaseRequestPages();
     }
 
@@ -318,7 +318,8 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
                                const SpeculativeExecutionConfig&  sp_config,
                                const PDSepConfig&                 pd_sep_config,
                                const CacheStoreConfig& /*cache_store_config*/,
-                               bool use_device_malloc_block_pool):
+                               bool use_device_malloc_block_pool,
+                               bool enable_swa_async_mtp_reservation):
     config_(config),
     metrics_reporter_(metrics_reporter),
     kv_cache_config_(kv_cache_config),
@@ -328,6 +329,7 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
     pd_sep_config_(pd_sep_config),
     use_device_malloc_block_pool_(use_device_malloc_block_pool),
     warmup_(warmup),
+    enable_swa_async_mtp_reservation_(enable_swa_async_mtp_reservation),
     allocation_wait_state_(std::make_shared<KVCacheAllocationWaitState>()) {
     for (const auto& group : config_.topology().groups()) {
         RTP_LLM_CHECK_WITH_INFO(group.block_num > 0, "cache manager requires capacity-complete cache groups");
@@ -373,9 +375,9 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
 KVCacheManager::~KVCacheManager() {
     // Wait only for scans already using the allocator. Queued storage work
     // releases its own pages even after the manager can no longer be borrowed.
-    if (dspark_publication_access_) {
-        std::unique_lock lock(dspark_publication_access_->mutex);
-        dspark_publication_access_->manager = nullptr;
+    if (decode_publication_access_) {
+        std::unique_lock lock(decode_publication_access_->mutex);
+        decode_publication_access_->manager = nullptr;
     }
     // Queries, cleanup and capacity notifications must finish while the cache, RPC
     // manager and allocation wait state are still alive. Never join under a lock.
@@ -418,11 +420,14 @@ bool KVCacheManager::init() {
         return false;
     }
 
+    swa_decode_publication_unit_ = swaDecodePublicationUnit();
     coordinator_manager_ = std::make_shared<CoordinatorCacheManager>(config_,
                                                                      AllocationType::DEVICE,
                                                                      metrics_reporter_,
                                                                      kv_cache_config_.reserve_block_ratio,
-                                                                     pd_sep_config_.role_type);
+                                                                     pd_sep_config_.role_type,
+                                                                     swaMaxMtpAdvance(),
+                                                                     swa_decode_publication_unit_);
 
     if (use_device_malloc_block_pool_) {
         RTP_LLM_LOG_INFO("use raw device malloc KV cache block-pool backing");
@@ -487,12 +492,7 @@ bool KVCacheManager::init() {
 #endif
     }
     coordinator_manager_->attachBlockTreeCache(block_tree_cache_);
-#ifdef RTP_LLM_USE_REMOTE_KV_CACHE
-    if (kv_cache_config_.enable_remote_cache && remoteCacheDecodePublicationEnabled()
-        && pd_sep_config_.role_type == RoleType::DECODE && isAllocatorOwner() && sp_config_.type == SP_TYPE_DSPARK) {
-        initDSparkPublicationHandoff();
-    }
-#endif
+    maybeInitDecodePublicationHandoff();
     initCacheEventPublisher();
 
     missing_cleanup_thread_ = std::thread(&KVCacheManager::missingCleanupLoop, this);
@@ -503,13 +503,22 @@ bool KVCacheManager::init() {
     return startFrozenTaskRecovery();
 }
 
-void KVCacheManager::initDSparkPublicationHandoff() {
+void KVCacheManager::maybeInitDecodePublicationHandoff() {
+#ifdef RTP_LLM_USE_REMOTE_KV_CACHE
+    if (kv_cache_config_.enable_remote_cache && remoteCacheDecodePublicationEnabled()
+        && pd_sep_config_.role_type == RoleType::DECODE && isAllocatorOwner()) {
+        initDecodePublicationHandoff();
+    }
+#endif
+}
+
+void KVCacheManager::initDecodePublicationHandoff() {
     // Even canceled storage tasks must be able to retire their REQUEST
     // references without allocating memory.
     for (const auto& pool : coordinator_manager_->groupBlockPools()) {
         pool->prepareDeferredRequestRelease();
     }
-    dspark_publication_access_ = std::make_shared<DSparkPublicationManagerAccess>(this);
+    decode_publication_access_ = std::make_shared<DecodePublicationManagerAccess>(this);
 }
 
 bool KVCacheManager::startFrozenTaskRecovery() {
@@ -796,26 +805,35 @@ KVCacheManager::holdPDLoadDestination(const GroupBlockIds& rows, const PDLoadDes
 
 bool KVCacheManager::freezeUnknownDecodeWriter(const BatchKVCacheResource& resource) const noexcept {
     if (!isAllocatorOwner() || !coordinator_manager_) return false;
-    DecodeFrozenPages frozen;
-    const auto& pools = coordinator_manager_->groupBlockPools();
-    const auto& tags = config_.groupTags();
-    for (size_t group = 0; group < tags.size() && group < pools.size(); ++group) {
-        const auto& pool = pools[group];
-        if (!pool) continue;
-        for (int batch = 0; batch < resource.batchSize(); ++batch) {
-            for (auto block : resource.blocks(batch, tags[group])) {
-                // Own a frozen reference even if another operation already
-                // froze this page: its later recovery must not hide our hold.
-                freezeDecodePage(frozen, pool, block);
+    try {
+        DecodeFrozenPages frozen;
+        const auto&       pools = coordinator_manager_->groupBlockPools();
+        const auto&       tags  = config_.groupTags();
+        for (size_t group = 0; group < tags.size() && group < pools.size(); ++group) {
+            const auto& pool = pools[group];
+            if (!pool) continue;
+            for (int batch = 0; batch < resource.batchSize(); ++batch) {
+                for (auto block : resource.blocks(batch, tags[group])) {
+                    collectFreezeDecodePage(frozen, pool, block, freeze_page_hook_for_test_);
+                }
             }
         }
+        // Endpoint STATE/SWA pages may have left the current table. Their ordinary
+        // connector pins must also be replaceable by native frozen references.
+        collectFreezeDecodeEndpointPages(frozen, resource.decode_endpoint, freeze_page_hook_for_test_);
+        // Freeze only after all deduplication allocations succeed, so an OOM failure
+        // leaves zero partial frozen custody behind while ordinary refs still hold pages.
+        for (const auto& [pool, blocks] : frozen) {
+            for (auto block : blocks) {
+                // Own a frozen reference even if another operation already
+                // froze this page: its later recovery must not hide our hold.
+                pool->freezeBlock(block, "Decode writer completion unknown; native FROZEN custody");
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
     }
-    // Endpoint STATE/SWA pages may have left the current table. Their ordinary
-    // connector pins must also be replaceable by native frozen references.
-    freezeDecodeEndpointPages(frozen, resource.decode_endpoint);
-    for (const auto& endpoint : resource.decode_provisional_endpoints)
-        freezeDecodeEndpointPages(frozen, endpoint);
-    return true;
 }
 
 size_t KVCacheManager::decodePublicationUnit(bool allow_linear) const {
@@ -836,94 +854,47 @@ size_t KVCacheManager::decodePublicationUnit(bool allow_linear) const {
     return unit;
 }
 
-std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainDecodeEndpoint(
-    const torch::Tensor& physical_ids, const std::vector<std::string>& tags, size_t row, size_t end,
-    const std::shared_ptr<const DecodeEndpoint>& previous, bool defer_writer_wait,
-    const torch::Tensor& writer_kernel_ids) const {
-    if (!physical_ids.defined() || physical_ids.dim() != 3 || !physical_ids.is_cpu() || physical_ids.scalar_type() != torch::kInt32
-        || row >= static_cast<size_t>(physical_ids.size(1))
-        || tags.size() != static_cast<size_t>(physical_ids.size(0))) return {};
-    const bool exact_writer_row = writer_kernel_ids.defined();
-    if (exact_writer_row && (!writer_kernel_ids.is_cpu() || writer_kernel_ids.scalar_type() != torch::kInt32
-        || writer_kernel_ids.dim() != 3 || writer_kernel_ids.size(0) != physical_ids.size(0)
-        || writer_kernel_ids.size(1) != physical_ids.size(1))) return {};
-    return retainDecodeEndpointPages(end, previous, [&](const std::string& tag) {
-        const auto it = std::find(tags.begin(), tags.end(), tag);
-        const auto input = it == tags.end() ? torch::Tensor{} :
-            physical_ids.select(0, it - tags.begin()).select(0, row);
-        const auto kernel = exact_writer_row && it != tags.end() ?
-            writer_kernel_ids.select(0, it - tags.begin()).select(0, row) : torch::Tensor{};
-        return [input, kernel, exact_writer_row](size_t slot, bool full) -> BlockIdxType {
-            if (!input.defined() || !input.numel()
-                || ((full || exact_writer_row) && slot >= static_cast<size_t>(input.numel()))) {
-                return NULL_BLOCK_IDX;
-            }
-            const auto source = input.accessor<int32_t, 1>()[slot % input.numel()];
-            // These native STATE/SWA pages have identical physical and kernel IDs.
-            // A missing column must never wrap to a page from an earlier endpoint.
-            if (exact_writer_row && !full
-                && (slot >= static_cast<size_t>(kernel.numel()) || kernel.accessor<int32_t, 1>()[slot] != source)) {
-                return NULL_BLOCK_IDX;
-            }
-            return source;
-        };
-    }, defer_writer_wait, /*share_full_prefix=*/exact_writer_row);
-}
-
-std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainDecodeEndpoint(
-    const BatchKVCacheResource& resource, size_t end,
-    const std::shared_ptr<const DecodeEndpoint>& previous) const {
-    if (resource.batchSize() != 1) return {};
-    return retainDecodeEndpointPages(end, previous, [&](const std::string& tag) {
-        const auto* blocks = &resource.blocks(0, tag);
-        return [blocks](size_t slot, bool) -> BlockIdxType {
-            // Host BlockIds retain logical positions: removed old SWA slots
-            // become NULL, not a compact ring that may wrap to a newer page.
-            if (slot >= blocks->size()) return NULL_BLOCK_IDX;
-            return (*blocks)[slot];
-        };
-    }, /*defer_writer_wait=*/true);
-}
-
 template<typename ReadGroup>
 std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainDecodeEndpointPages(
-    size_t end, const std::shared_ptr<const DecodeEndpoint>& previous,
-    ReadGroup&& read_group, bool defer_writer_wait, bool share_full_prefix,
-    const std::unordered_map<std::string, std::vector<size_t>>* release_state_slots) const {
+    size_t start_key, size_t end, ReadGroup&& read_group,
+    const std::unordered_map<std::string, std::vector<size_t>>& release_state_slots) const {
     // Decode owns the native pages locally; the existing D->P projection
     // performs the actual target-CP slicing at publication time.
     if (decode_capture_stopped_.load() || !isAllocatorOwner() || !coordinator_manager_ || !end) return {};
-    const bool release_snapshot = release_state_slots != nullptr;
-    const auto unit = decodePublicationUnit(/*allow_linear=*/release_snapshot);
+    const auto unit = decodePublicationUnit(/*allow_linear=*/true);
     if (!unit || end % unit) return {};
-    auto endpoint = std::make_shared<DecodeEndpoint>();
-    endpoint->end = end;
-    endpoint->release_snapshot = release_snapshot;
-    const auto& pools = coordinator_manager_->groupBlockPools();
     const size_t canonical = config_.seq_size_per_block *
         (parallelism_config_.prefill_cp_config.kv_cache_sharded ? parallelism_config_.prefill_cp_config.prefill_cp_size : 1);
+    if (!canonical || end <= start_key * canonical) return {};
+    auto endpoint = std::make_shared<DecodeEndpoint>();
+    endpoint->start_key = start_key;
+    endpoint->end = end;
+    endpoint->release_snapshot = true;
+    const auto& pools = coordinator_manager_->groupBlockPools();
     for (size_t group_id = 0; group_id < config_.groupTags().size(); ++group_id) {
         const auto& tag = config_.groupTags()[group_id];
         const auto& group = config_.topology().group(tag);
         if (!group.policy.enable_prefix_reuse) continue;
         if (group.policy.group_type != CacheGroupType::FULL && group.policy.group_type != CacheGroupType::SWA
-            && !(release_snapshot && group.policy.group_type == CacheGroupType::LINEAR))
-            throw std::runtime_error("DSV4.1 endpoint requires native FULL/SWA pages");
+            && group.policy.group_type != CacheGroupType::LINEAR)
+            throw std::runtime_error("DSV4.1 endpoint requires native FULL/SWA/LINEAR pages");
         if (group_id >= pools.size()) return {};
         const auto& pool = pools[group_id];
         if (!pool || pool->where() != MemoryType::MEMORY_GPU) return {};
-        const size_t count = end / group.seqSizePerBlock();
+        const size_t span = group.seqSizePerBlock();
+        if (!span) return {};
+        const size_t count = end / span;
         if (!count) return {};
         const bool full = group.policy.group_type == CacheGroupType::FULL;
-        const size_t first = full ? 0 : count - std::min(count, group.reuseBlockCount(end / canonical));
-        const auto* selected_slots = release_state_slots && !full ? &release_state_slots->at(tag) : nullptr;
-        if (share_full_prefix) {
-            const size_t bytes = pool->blockSizeBytes();
-            const size_t retained = selected_slots ? selected_slots->size() : count - first;
-            if (bytes && retained > (std::numeric_limits<size_t>::max() - endpoint->retained_page_bytes) / bytes)
-                return {};
-            endpoint->retained_page_bytes += retained * bytes;
-        }
+        if (full && (start_key * canonical) % span != 0) return {};
+        const size_t first = full ? (start_key * canonical) / span : 0;
+        if (full && first >= count) return {};
+        const auto* selected_slots = !full ? &release_state_slots.at(tag) : nullptr;
+        const size_t retained = full ? (count - first) : selected_slots->size();
+        const size_t bytes = pool->blockSizeBytes();
+        if (bytes && retained > (std::numeric_limits<size_t>::max() - endpoint->retained_page_bytes) / bytes)
+            return {};
+        endpoint->retained_page_bytes += retained * bytes;
         auto source_at = read_group(tag);
         auto pin = [&](BlockIdxType block) -> std::shared_ptr<const DecodeEndpoint::PageHold> {
             auto hold = std::make_shared<DecodeEndpoint::PageHold>();
@@ -933,46 +904,20 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainDecodeEndpointPages(
             if (!hold->pin) return {};
             return hold;
         };
-        if (share_full_prefix && full) {
-            auto segment = std::make_shared<DecodeEndpoint::FullPrefix>();
-            if (previous && previous->end <= end) {
-                const auto prior = previous->full_prefixes.find(tag);
-                if (prior != previous->full_prefixes.end()) {
-                    segment->previous = prior->second;
-                    segment->first = previous->end / group.seqSizePerBlock();
-                }
-            }
-            // Share continuously held allocations only when the current
-            // writer names the same pages at those absolute slots.
-            for (auto prefix = segment->previous.get(); prefix; prefix = prefix->previous.get()) {
-                bool matches = true;
-                for (size_t i = 0; i < prefix->suffix.size(); ++i) {
-                    const auto& held = prefix->suffix[i];
-                    if (held->pool.get() != pool.get() || source_at(prefix->first + i, true) != held->block) {
-                        matches = false;
-                        break;
-                    }
-                }
-                if (!matches) {
-                    segment->previous.reset();
-                    segment->first = 0;
-                    break;
-                }
-            }
-            segment->suffix.reserve(count - segment->first);
-            for (size_t slot = segment->first; slot < count; ++slot) {
+        auto& blocks = endpoint->blocks[tag];
+        blocks.assign(count, NULL_BLOCK_IDX);
+        auto& holds = endpoint->pages[tag];
+        if (full) {
+            holds.reserve(count - first);
+            for (size_t slot = first; slot < count; ++slot) {
                 const auto source = source_at(slot, true);
                 if (isNullBlockIdx(source)) return {};
                 auto held = pin(source);
                 if (!held) return {};
-                segment->suffix.push_back(std::move(held));
+                holds.push_back(std::move(held));
+                blocks[slot] = source;
             }
-            endpoint->full_prefixes.emplace(tag, std::move(segment));
-            continue;
-        }
-        auto& blocks = endpoint->blocks[tag]; blocks.assign(count, NULL_BLOCK_IDX);
-        auto& holds = endpoint->pages[tag];
-        if (selected_slots) {
+        } else {
             holds.reserve(selected_slots->size());
             for (size_t slot : *selected_slots) {
                 const auto source = source_at(slot, false);
@@ -982,61 +927,19 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainDecodeEndpointPages(
                 blocks.at(slot) = source;
                 holds.push_back(std::move(held));
             }
-            continue;
-        }
-        holds.reserve(count - first);
-        const DecodeEndpoint::PageHolds* prior = nullptr;
-        if (group.policy.group_type == CacheGroupType::FULL && previous && previous->end <= end) {
-            const auto found = previous->pages.find(tag);
-            if (found != previous->pages.end()) prior = &found->second;
-        }
-        for (size_t slot = first; slot < count; ++slot) {
-            const auto source = source_at(slot, group.policy.group_type == CacheGroupType::FULL);
-            if (isNullBlockIdx(source)) return {};
-            const auto* held = prior && slot < prior->size() ? (*prior)[slot].get() : nullptr;
-            if (held && held->pool.get() == pool.get() && held->block == source
-                && held->pin && held->pin.get() == pool.get() && held->pin.get_deleter().block == source) {
-                // This exact page's live connector pin already proves allocation.
-                holds.push_back((*prior)[slot]); // Share this FULL page, never the old endpoint's owner.
-            } else {
-                auto held = pin(source);
-                if (!held) return {};
-                holds.push_back(std::move(held));
-            }
-            blocks[slot] = source; // Actual DSV4.1 STATE/SWA use position-based pages, not LINEAR accept swaps.
         }
     }
-    try {
-#if USING_CUDA
-        // Production speculative captures remain pending until specUpdate,
-        // after the original final draft_event host wait. Other callers keep
-        // the synchronous capture contract; pin alone is not readiness.
-        if (!defer_writer_wait)
-            check_cuda_value(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()));
-#endif
-    } catch (...) {
-#if USING_CUDA
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            // Keep the original device-health stop. Native frozen references
-            // protect every actual page after this temporary endpoint unwinds.
-            decode_capture_stopped_.store(true);
-            DecodeFrozenPages frozen;
-            freezeDecodeEndpointPages(frozen, endpoint);
-        }
-#endif
-        throw;
-    }
-    RTP_LLM_LOG_DEBUG("DSV41_NATIVE_ENDPOINT H=%zu state_copies=0 source=original_pages writer_wait_deferred=%d",
-                      end, static_cast<int>(defer_writer_wait));
+    RTP_LLM_LOG_DEBUG("DSV41_NATIVE_ENDPOINT start_key=%zu H=%zu state_copies=0 source=original_pages retained_bytes=%zu",
+                      start_key, end, endpoint->retained_page_bytes);
     return endpoint;
 }
 
-std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
+std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDecodePages(
     const BatchKVCacheResource& resource, std::shared_ptr<StorageCompletionAdmission>* admission) const {
-    const auto unit = resource.dspark_decode_publication_unit;
+    const auto unit = resource.decode_publication_unit;
     const auto& tags = config_.groupTags();
     if (!unit || unit != decodePublicationUnit(/*allow_linear=*/true) || !coordinator_manager_
-        || resource.batchSize() != 1 || resource.dspark_release_provenance_lost) return {};
+        || resource.batchSize() != 1 || resource.decode_release_provenance_lost) return {};
     if (admission && !coordinator_manager_->canStartDecodePublication(resource)) return {};
 
     const auto source_at = [&](size_t group, size_t slot) -> BlockIdxType {
@@ -1046,80 +949,103 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
         return block > 0 ? block : NULL_BLOCK_IDX;
     };
 
-    const size_t latest = resource.dspark_release_computed_end.value_or(0) / unit * unit;
+    const size_t actual_computed_end = resource.decode_release_computed_end.value_or(0);
+    const size_t latest = actual_computed_end / unit * unit;
     size_t end = latest;
     const size_t canonical = config_.seq_size_per_block * (parallelism_config_.prefill_cp_config.kv_cache_sharded
         ? parallelism_config_.prefill_cp_config.prefill_cp_size : 1);
+    if (!canonical) return {};
+    const size_t skip_keys = resource.decodePublicationSkipKeys(actual_computed_end, canonical);
+    if (end <= skip_keys * canonical) return {};
+
     std::unordered_map<std::string, std::vector<size_t>> state_slots;
-    std::vector<std::unordered_map<BlockIdxType, size_t>> last_slot(tags.size());
     for (size_t group = 0; group < tags.size(); ++group) {
         const auto& spec = config_.topology().group(tags[group]);
         if (!spec.policy.enable_prefix_reuse) continue;
         if (spec.policy.group_type == CacheGroupType::FULL) {
             const auto span = spec.seqSizePerBlock();
-            size_t complete = 0;
+            if (!span || (skip_keys * canonical) % span != 0) return {};
+            const size_t first_full_slot = (skip_keys * canonical) / span;
+            size_t complete = first_full_slot;
             while (complete < end / span && !isNullBlockIdx(source_at(group, complete))) ++complete;
             end = std::min(end, complete * span / unit * unit);
         } else if (spec.policy.group_type == CacheGroupType::SWA
                    || spec.policy.group_type == CacheGroupType::LINEAR) {
             state_slots.try_emplace(tags[group]);
-            const auto row = resource.groupBlockIds(0, tags[group]);
-            if (row) {
-                for (size_t slot = 0; slot < row->blocksNum(); ++slot) {
-                    const auto block = row->blocks()[slot];
-                    if (block > 0) last_slot[group][block] = slot;
-                }
-            }
         } else {
             return {};
         }
     }
-    if (!end || !canonical || end <= resource.dspark_decode_start) return {};
+    if (!end || end <= skip_keys * canonical || end <= resource.decode_start) return {};
 
     // A clipped prefix before the newly computed decode span does not prove a
     // source checkpoint. Publish state only for the terminal aligned checkpoint.
     if (end == latest) {
         std::vector<std::pair<size_t, size_t>> candidate;
-        bool complete = true;
-        const size_t count = end / canonical;
+        std::vector<BlockIdxType>              non_zero_blocks;
+        bool                                   complete = true;
         for (size_t group = 0; group < tags.size() && complete; ++group) {
             const auto& tag = tags[group];
             if (!state_slots.count(tag)) continue;
             const auto& spec = config_.topology().group(tag);
             const bool is_linear = spec.policy.group_type == CacheGroupType::LINEAR;
-            if (is_linear && resource.dspark_release_stop_clipped) {
+            if (is_linear && resource.decode_release_linear_state_invalid) {
                 complete = false;
                 break;
             }
-            const auto span = spec.seqSizePerBlock();
-            const size_t required = std::min(count, spec.reuseBlockCount(count));
-            const auto backfills = resource.dspark_state_backfills.find(tag);
-            for (size_t key = count - required; key < count; ++key) {
+            const auto backfills = resource.decode_state_backfills.find(tag);
+            if (is_linear && backfills != resource.decode_state_backfills.end() && !backfills->second.empty()) {
+                complete = false;
+                break;
+            }
+            const auto row = resource.groupBlockIds(0, tag);
+            if (row) {
+                non_zero_blocks.clear();
+                for (const auto block : row->blocks()) {
+                    if (block > 0) non_zero_blocks.push_back(block);
+                }
+                std::sort(non_zero_blocks.begin(), non_zero_blocks.end());
+                const auto dup = std::adjacent_find(non_zero_blocks.begin(), non_zero_blocks.end());
+                if (dup != non_zero_blocks.end()) {
+                    RTP_LLM_LOG_WARNING(
+                        "DSpark decode release rejected state publication for group=%s due to duplicate "
+                        "physical block=%lld",
+                        tag.c_str(),
+                        static_cast<long long>(*dup));
+                    complete = false;
+                    break;
+                }
+            }
+            const auto   span      = spec.seqSizePerBlock();
+            if (span == 0 || span != canonical) {
+                complete = false;
+                break;
+            }
+            const size_t count     = end / canonical;
+            const size_t required  = std::min(count, spec.reuseBlockCount(count));
+            const size_t first_key = std::max(skip_keys, count - required);
+            for (size_t key = first_key; key < count; ++key) {
                 const size_t checkpoint = (key + 1) * canonical;
-                if (checkpoint % span) {
+                const size_t slot  = checkpoint / span - 1;
+                const auto   block = source_at(group, slot);
+                if (isNullBlockIdx(block)) {
                     complete = false;
                     break;
                 }
-                const size_t slot = checkpoint / span - 1;
-                const auto block = source_at(group, slot);
-                const auto latest_slot = last_slot[group].find(block);
-                if (isNullBlockIdx(block) || latest_slot == last_slot[group].end() || latest_slot->second != slot) {
-                    complete = false;
-                    break;
-                }
-                const size_t window = !is_linear && spec.policy.sliding_window_size > 0
-                    ? std::min(span, static_cast<size_t>(spec.policy.sliding_window_size)) : span;
-                const bool requires_handoff = is_linear
-                    ? resource.dspark_decode_start > 0
-                    : checkpoint - window < resource.dspark_decode_start;
+                const size_t window = !is_linear && spec.policy.sliding_window_size > 0 ?
+                                          std::min(span, static_cast<size_t>(spec.policy.sliding_window_size)) :
+                                          span;
+                const bool requires_handoff = is_linear ?
+                                                  resource.decode_start > 0 :
+                                                  checkpoint - window < resource.decode_start;
                 if (requires_handoff) {
                     const auto handoff = resource.prefillComputedEnd();
-                    if (!handoff || static_cast<size_t>(*handoff) < resource.dspark_decode_start) {
+                    if (!handoff || static_cast<size_t>(*handoff) < resource.decode_start) {
                         complete = false;
                         break;
                     }
                 }
-                if (backfills != resource.dspark_state_backfills.end()) {
+                if (!is_linear && backfills != resource.decode_state_backfills.end()) {
                     const auto replacement = backfills->second.find(slot);
                     if (replacement != backfills->second.end() && replacement->second > checkpoint - window) {
                         complete = false;
@@ -1149,7 +1075,11 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
                 if (!spec.policy.enable_prefix_reuse) continue;
                 const auto& pool = pools.at(group);
                 if (!pool || pool->where() != MemoryType::MEMORY_GPU) return {};
-                const auto count = spec.policy.group_type == CacheGroupType::FULL ? end / spec.seqSizePerBlock()
+                const auto span = spec.seqSizePerBlock();
+                if (!span) return {};
+                const auto first_full_slot = (skip_keys * canonical) / span;
+                const auto count = spec.policy.group_type == CacheGroupType::FULL
+                    ? (end / span - first_full_slot)
                     : state_slots.at(tags[group]).size();
                 const auto size = pool->blockSizeBytes();
                 if (size && count > (std::numeric_limits<size_t>::max() - bytes) / size) return {};
@@ -1162,56 +1092,85 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
             }
         }
     }
-    auto endpoint = retainDecodeEndpointPages(end, {}, [&](const std::string& tag) {
+    auto endpoint = retainDecodeEndpointPages(skip_keys, end, [&](const std::string& tag) {
         const auto group = std::distance(tags.begin(), std::find(tags.begin(), tags.end(), tag));
         return [&, group](size_t slot, bool) { return source_at(group, slot); };
-    }, /*defer_writer_wait=*/true, /*share_full_prefix=*/true, &state_slots);
+    }, state_slots);
     if (endpoint && admission) *admission = std::move(reservation);
     return endpoint;
 }
 
-bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool append_only) {
+bool KVCacheManager::tryDeferDecodePublication(const FreeInfo& free_info, bool append_only) {
     auto& source = *free_info.batch_kv_cache_resource;
-    const auto computed_end = source.dspark_release_computed_end.value_or(0);
-    const auto unit = source.dspark_decode_publication_unit;
-    if (!dspark_publication_access_ || !unit || source.batchSize() != 1
-        || computed_end / unit <= source.dspark_decode_start / unit
-        || source.dspark_release_provenance_lost) {
+    const auto computed_end = source.decode_release_computed_end.value_or(0);
+    const auto unit = source.decode_publication_unit;
+    if (!decode_publication_access_ || !unit || source.batchSize() != 1
+        || computed_end / unit <= source.decode_start / unit
+        || source.decode_release_provenance_lost) {
         return false;
     }
-    const auto aligned_end = computed_end / unit * unit;
-    if (const auto& handoff = source.prefillComputedEnd();
-        handoff && *handoff >= 0 && static_cast<size_t>(*handoff) <= computed_end
-        && aligned_end <= static_cast<size_t>(*handoff)) {
+    const size_t canonical_unit = config_.seq_size_per_block * (parallelism_config_.prefill_cp_config.kv_cache_sharded
+        ? parallelism_config_.prefill_cp_config.prefill_cp_size : 1);
+    if (!canonical_unit) return false;
+    const size_t skip_keys = source.decodePublicationSkipKeys(computed_end, canonical_unit);
+    const auto   aligned_end = computed_end / unit * unit;
+    if (aligned_end / canonical_unit <= skip_keys) {
         return false;
     }
     const auto backend = block_tree_cache_->storageBackend();
     if (!backend || !backend->canStartDecodePublication(source)) return false;
 
-    // Charge only prefix-reusable pools retained for publication planning;
-    // release non-reusable pools (e.g., decoder_swa_kv) immediately once queued.
+    // Charge only prefix-reusable response blocks retained for publication planning;
+    // release non-reusable pools (e.g., decoder_swa_kv), prefill-owned FULL
+    // prefix blocks, and trailing unpublishable FULL lookahead blocks immediately once queued.
     size_t queued_bytes = 0;
+    size_t total_retained_slots = 0;
     const auto& tags = config_.groupTags();
     const auto& pools = coordinator_manager_->groupBlockPools();
-    auto work = std::make_shared<DSparkPublicationWork>();
+    auto work = std::make_shared<DecodePublicationWork>();
     work->rows.reserve(tags.size());
-    std::vector<size_t> non_reusable_groups;
-    non_reusable_groups.reserve(tags.size());
+    struct ImmediateSpec {
+        size_t group;
+        size_t keep_begin{0};
+        size_t keep_end{0}; // [keep_begin, keep_end) stays retained; 0..0 triggers full swap for non-reusable groups
+        bool   full_swap{false};
+    };
+    std::vector<ImmediateSpec> immediate_specs;
+    immediate_specs.reserve(tags.size());
     for (size_t group = 0; group < tags.size(); ++group) {
         const auto& spec = config_.topology().group(tags[group]);
         const auto& row = source.blocks(0, tags[group]);
         if (!spec.policy.enable_prefix_reuse) {
             if (!row.empty()) {
-                non_reusable_groups.push_back(group);
+                immediate_specs.push_back({group, 0, 0, true});
             }
             continue;
         }
+        size_t keep_begin = 0;
+        size_t keep_end   = row.size();
+        if (spec.policy.group_type == CacheGroupType::FULL) {
+            const size_t span = spec.seqSizePerBlock();
+            if (!span || (skip_keys * canonical_unit) % span != 0) return false;
+            keep_end   = std::min(row.size(), aligned_end / span);
+            keep_begin = std::min(keep_end, (skip_keys * canonical_unit) / span);
+            if (keep_begin > 0 || keep_end < row.size()) {
+                immediate_specs.push_back({group, keep_begin, keep_end, false});
+            }
+        }
         work->rows.push_back({pools[group], &row});
+        size_t retained_pages = 0;
+        for (size_t slot = keep_begin; slot < keep_end; ++slot) {
+            if (!isNullBlockIdx(row[slot])) {
+                ++retained_pages;
+            }
+        }
+        total_retained_slots += retained_pages;
         const auto bytes = pools[group]->blockSizeBytes();
-        if (bytes && row.size() > (std::numeric_limits<size_t>::max() - queued_bytes) / bytes) return false;
-        queued_bytes += row.size() * bytes;
+        if (bytes && retained_pages > (std::numeric_limits<size_t>::max() - queued_bytes) / bytes) return false;
+        queued_bytes += retained_pages * bytes;
     }
-    if (work->rows.empty()) return false;
+    if (work->rows.empty() || total_retained_slots == 0) return false;
+    if (!backend->canStartDecodePublication(source)) return false;
     work->admission = backend->reserveDecodePublication(queued_bytes);
     if (!work->admission) {
         RTP_LLM_LOG_DEBUG("DTOP_GPU preparation admission=rejected queued_bytes=%zu", queued_bytes);
@@ -1233,46 +1192,100 @@ bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool a
     struct ImmediateRow {
         size_t group;
         BlockIds* detached_ids;
-        BlockIds extracted;
+        BlockIds extracted_full_swap;
+        std::vector<std::pair<size_t, BlockIdxType>> extracted_slots;
+        BlockIndicesType release_blocks;
+        bool full_swap;
     };
     std::vector<ImmediateRow> immediate_rows;
-    immediate_rows.reserve(non_reusable_groups.size());
-    for (size_t group : non_reusable_groups) {
-        auto& src_ids = source.cacheResource(0).mutableBlockIds(tags[group]);
-        immediate_rows.push_back({group, &src_ids, BlockIds(src_ids.kernelBlocksPerKvBlock())});
+    immediate_rows.reserve(immediate_specs.size());
+    for (const auto& imm : immediate_specs) {
+        auto& src_ids = source.cacheResource(0).mutableBlockIds(tags[imm.group]);
+        ImmediateRow row_entry{imm.group, &src_ids, BlockIds(src_ids.kernelBlocksPerKvBlock()), {}, {}, imm.full_swap};
+        if (!imm.full_swap) {
+            const auto& blocks = src_ids.blocks();
+            for (size_t slot = 0; slot < imm.keep_begin && slot < blocks.size(); ++slot) {
+                row_entry.extracted_slots.emplace_back(slot, blocks[slot]);
+                if (!isNullBlockIdx(blocks[slot])) {
+                    row_entry.release_blocks.push_back(blocks[slot]);
+                }
+            }
+            for (size_t slot = imm.keep_end; slot < blocks.size(); ++slot) {
+                row_entry.extracted_slots.emplace_back(slot, blocks[slot]);
+                if (!isNullBlockIdx(blocks[slot])) {
+                    row_entry.release_blocks.push_back(blocks[slot]);
+                }
+            }
+        }
+        immediate_rows.push_back(std::move(row_entry));
     }
     work->pending_free_phases.store(immediate_rows.empty() ? 1 : 2, std::memory_order_relaxed);
     work->owns_request_pages.store(true);
     source.swap(detached);
     for (auto& imm : immediate_rows) {
-        std::swap(*imm.detached_ids, imm.extracted);
-    }
-    block_tree_cache_detail::ScopeRollback restore([&] {
-        work->owns_request_pages.store(false);
-        work->pending_free_phases.store(0, std::memory_order_relaxed);
-        for (auto& imm : immediate_rows) {
-            std::swap(*imm.detached_ids, imm.extracted);
+        if (imm.full_swap) {
+            std::swap(*imm.detached_ids, imm.extracted_full_swap);
+        } else {
+            for (const auto& [slot, block] : imm.extracted_slots) {
+                (void)block;
+                imm.detached_ids->setAt(slot, NULL_BLOCK_IDX);
+            }
         }
-        source.swap(detached);
+    }
+    auto release_immediate_rows = [&] {
+        if (immediate_rows.empty()) {
+            return;
+        }
+        const int64_t begin_time_us = metrics_reporter_ == nullptr ? 0 : currentTimeUs();
+        bool capacity_grew = false;
+        for (const auto& imm : immediate_rows) {
+            capacity_grew |= pools[imm.group]->releaseDeferredRequestReferences(
+                imm.full_swap ? imm.extracted_full_swap.blocks() : imm.release_blocks);
+        }
+        if (capacity_grew) {
+            notifyAllocationChangeState(allocation_wait_state_);
+        }
+        const int64_t elapsed_us = metrics_reporter_ == nullptr ? 0 : (currentTimeUs() - begin_time_us);
+        work->recordFreePhase(elapsed_us);
+    };
+    block_tree_cache_detail::ScopeRollback restore([&] {
+        if (work->owns_request_pages.exchange(false)) {
+            work->pending_free_phases.store(0, std::memory_order_relaxed);
+            for (auto& imm : immediate_rows) {
+                if (imm.full_swap) {
+                    std::swap(*imm.detached_ids, imm.extracted_full_swap);
+                } else {
+                    for (const auto& [slot, block] : imm.extracted_slots) {
+                        imm.detached_ids->setAt(slot, block);
+                    }
+                }
+            }
+            source.swap(detached);
+            return;
+        }
+        // A synchronous backend already drained work->rows inside prepare_source()
+        // before unwinding. Retire remaining immediate_rows and leave source empty
+        // so the caller cannot double-decRef the released blocks.
+        release_immediate_rows();
     });
     const bool queued = backend->enqueueCompletedDecode(
         detached, computed_end,
-        [access = dspark_publication_access_, work, keys = std::move(keys),
+        [access = decode_publication_access_, work, keys = std::move(keys),
          queued_bytes]() -> std::shared_ptr<const BatchKVCacheResource> {
             block_tree_cache_detail::ScopeRollback release([&] { work->releaseRequestPages(); });
-            RTP_LLM_PROFILE_SCOPE("cache.dspark.prepare_publication");
+            RTP_LLM_PROFILE_SCOPE("cache.decode.prepare_publication");
             auto& resource = *work->resource;
             std::shared_ptr<const DecodeEndpoint> endpoint;
             {
                 std::shared_lock lock(access->mutex);
                 if (!access->manager) return {};
-                resource.dspark_release_admission = work->admission;
-                endpoint = access->manager->retainReleasedDSparkPages(
-                    resource, &resource.dspark_release_admission);
+                resource.decode_release_admission = work->admission;
+                endpoint = access->manager->retainReleasedDecodePages(
+                    resource, &resource.decode_release_admission);
             }
             if (!endpoint) return {};
             if (endpoint->retained_page_bytes > queued_bytes) {
-                RTP_LLM_LOG_ERROR("DSpark publication pinned more bytes than its preparation reservation");
+                RTP_LLM_LOG_ERROR("Decode publication pinned more bytes than its preparation reservation");
                 return {};
             }
             const auto pinned_bytes = endpoint->retained_page_bytes;
@@ -1284,26 +1297,12 @@ bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool a
             work->admission->reduceTo(pinned_bytes);
             return work->resource;
         });
-    if (queued) restore.dismiss();
-    if (queued && !immediate_rows.empty()) {
-        const int64_t begin_time_us = metrics_reporter_ == nullptr ? 0 : currentTimeUs();
-        bool capacity_grew = false;
-        for (const auto& imm : immediate_rows) {
-            capacity_grew |= pools[imm.group]->releaseDeferredRequestReferences(imm.extracted.blocks());
-        }
-        if (capacity_grew) {
-            notifyAllocationChangeState(allocation_wait_state_);
-        }
-        const int64_t elapsed_us = metrics_reporter_ == nullptr ? 0 : (currentTimeUs() - begin_time_us);
-        work->recordFreePhase(elapsed_us);
+    if (queued || !work->owns_request_pages.load(std::memory_order_acquire)) {
+        restore.dismiss();
+        release_immediate_rows();
+        return true;
     }
-    return queued;
-}
-
-bool KVCacheManager::captureCompletedDecode(const BatchKVCacheResource& resource,
-                                            size_t                      computed_end,
-                                            bool                        finished) const {
-    return coordinator_manager_ && coordinator_manager_->captureCompletedDecode(resource, computed_end, finished);
+    return false;
 }
 
 void KVCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {
@@ -1320,6 +1319,45 @@ int KVCacheManager::singleBatchNeedBlocks(const BatchKVCacheResourcePtr& batch_k
     RTP_LLM_CHECK_WITH_INFO(coordinator_manager_ != nullptr,
                             "singleBatchNeedBlocks called before KVCacheManager initialized");
     return coordinator_manager_->singleBatchNeedBlocks(batch_kv_cache_resource, seq_len, reserve_step);
+}
+
+int KVCacheManager::swaMaxMtpAdvance() const {
+    if (!enable_swa_async_mtp_reservation_ || sp_config_.type == SP_TYPE_NONE) {
+        return 0;
+    }
+    const int64_t verify_width = sp_config_.verifyDraftWidth();
+    RTP_LLM_CHECK_WITH_INFO(verify_width >= 0 && verify_width < std::numeric_limits<int>::max(),
+                            "speculative verify width is out of range for SWA advance: %ld",
+                            verify_width);
+    return static_cast<int>(verify_width + 1);
+}
+
+int64_t KVCacheManager::swaDecodePublicationUnit() const {
+#ifdef RTP_LLM_USE_REMOTE_KV_CACHE
+    if (!remoteCacheDecodePublicationEnabled() || pd_sep_config_.role_type != RoleType::DECODE
+        || !kv_cache_config_.enable_remote_cache) {
+        return 0;
+    }
+    const size_t unit = decodePublicationUnit(/*allow_linear=*/true);
+    return static_cast<int64_t>(std::min<size_t>(unit, static_cast<size_t>(std::numeric_limits<int64_t>::max())));
+#else
+    return 0;
+#endif
+}
+
+int KVCacheManager::swaRetainedDecodeBlocks(const GroupBase& group,
+                                            int64_t          reserve_step,
+                                            bool             enable_reuse_cache) const {
+    const int     active_tail  = SWACacheManager::activeTailBlockCount(group.policy);
+    const int64_t block_tokens = group.spec != nullptr ? static_cast<int64_t>(group.seqSizePerBlock()) : 0;
+    const int64_t pub_unit     = (enable_reuse_cache && group.policy.enable_prefix_reuse) ? swa_decode_publication_unit_ : 0;
+    return SWACacheManager::retainedDecodeBlocks(active_tail,
+                                                 block_tokens,
+                                                 group.policy.sliding_window_size,
+                                                 reserve_step,
+                                                 swaMaxMtpAdvance(),
+                                                 pub_unit,
+                                                 group.policy.validate_tail_blocks);
 }
 
 int KVCacheManager::estimatePeakNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource,
@@ -1697,7 +1735,7 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request,
         RTP_LLM_LOG_WARNING("KVCacheManager::executeFunction: unsupported request type");
         return false;
     }
-    RTP_LLM_LOG_INFO("transfer_lifecycle event=rpc_execute_enter trace=%lu request=%ld rank=%ld timeout_ms=%ld",
+    RTP_LLM_LOG_DEBUG("transfer_lifecycle event=rpc_execute_enter trace=%lu request=%ld rank=%ld timeout_ms=%ld",
                       request.mem_request().transfer_trace_id(), request.mem_request().transfer_request_id(),
                       parallelism_config_.tp_rank, request.mem_request().timeout_ms());
     if (!block_tree_cache_) {
@@ -1744,7 +1782,7 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request,
     transfer_task.setWorkflow(request.mem_request().transfer_workflow_id(), request.mem_request().transfer_parent_id());
     const auto status = block_tree_cache_->executeTransfer(std::move(transfer_task));
     BlockTransferRequestConverter::encodeTransferResult(*memory_response, status);
-    RTP_LLM_LOG_INFO("transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
+    RTP_LLM_LOG_DEBUG("transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
                       request.mem_request().transfer_trace_id(), parallelism_config_.tp_rank,
                       static_cast<int64_t>(status.status.code()), status.buffer_safe);
     if (!status.ok()) {
@@ -1767,16 +1805,18 @@ void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporte
         publisher_config.enable_vipserver     = kv_cache_config_.kvcm_enable_vipserver;
         publisher_config.vipserver_domain     = kv_cache_config_.kvcm_vipserver_domain;
         publisher_config.server_address       = kv_cache_config_.kvcm_server_address;
-        std::optional<KVCacheEventPublisherContext> control_context;
-        std::optional<bool>                         control_merge_full_specs;
+        KVCacheEventPublisherContext publisher_context;
+        publisher_context.instance_group = resolveKVCacheEventInstanceGroup(
+            kv_cache_config_.kv_cache_event_instance_group, kv_cache_config_.kvcm_instance_group);
+        publisher_context.instance_id = kv_cache_config_.kv_cache_event_instance_id;
+        std::optional<bool> control_merge_full_specs;
 #ifdef RTP_LLM_USE_REMOTE_KV_CACHE
         if (const auto backend = std::dynamic_pointer_cast<KVCMStorageBackend>(block_tree_cache_->storageBackend())) {
             if (const auto control = backend->controlConfig()) {
-                control_context.emplace();
-                control_merge_full_specs                   = control->merge_full_specs;
-                control_context->instance_group            = control->instance_group;
-                control_context->instance_id               = control->instance_id;
-                control_context->register_instance_request = control->register_instance_request;
+                control_merge_full_specs                    = control->merge_full_specs;
+                publisher_context.instance_group            = control->instance_group;
+                publisher_context.instance_id               = control->instance_id;
+                publisher_context.register_instance_request = control->register_instance_request;
                 publisher_config.enable_vipserver          = control->enable_vipserver;
                 publisher_config.vipserver_domain          = control->vipserver_domain;
                 publisher_config.server_addresses          = control->addresses;
@@ -1787,7 +1827,8 @@ void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporte
         if (!publisher_type.empty() && publisher_type != "none" && !publish_cache_events) {
             RTP_LLM_LOG_WARNING("unknown HBM event publisher type=%s; cache events disabled", publisher_type.c_str());
         }
-        if (!publish_cache_events && !control_context) {
+        const bool has_backend_registration = !publisher_context.register_instance_request.empty();
+        if (!publish_cache_events && !has_backend_registration) {
             return;
         }
         if (!kv_cache_config_.reuse_cache || !kv_cache_config_.enable_device_cache) {
@@ -1823,7 +1864,7 @@ void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporte
             full_group_tags.push_back("indexer_kv_c2");
         }
         const auto& group_sets = block_tree_cache_->groupSets();
-        // Remote payload and HBM event registration must expose the same effective wire specs.
+        // HBM reports follow the backend's FULL merge decision.
         // Event-only deployments keep the local GroupSet geometry fallback.
         const bool merge_full_specs =
             control_merge_full_specs.has_value() ?
@@ -1851,11 +1892,6 @@ void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporte
                 reuse_group_tags.end());
         }
 
-        KVCacheEventPublisherContext publisher_context;
-        publisher_context.instance_group = resolveKVCacheEventInstanceGroup(
-            kv_cache_config_.kv_cache_event_instance_group,
-            control_context ? control_context->instance_group : kv_cache_config_.kvcm_instance_group);
-        publisher_context.instance_id  = kv_cache_config_.kv_cache_event_instance_id;
         publisher_context.host_ip_port = kv_cache_config_.kv_cache_event_host_ip_port;
         publisher_context.model_name   = runtime_config_.model_name;
         publisher_context.dtype        = getDataTypeStr(config_.dtype);
@@ -1881,19 +1917,15 @@ void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporte
             !publisher_context.instance_group.empty() && !publisher_context.instance_id.empty()
             && !publisher_context.host_ip_port.empty() && !publisher_context.model_name.empty()
             && !publisher_context.dtype.empty() && publisher_context.block_size_tokens > 0
-            && !publisher_context.specs.empty() && publisher_config.snapshot_interval_ms > 0
-            && (!control_context || publisher_context.instance_group == control_context->instance_group);
+            && !publisher_context.specs.empty() && publisher_config.snapshot_interval_ms > 0;
         if (!publish_cache_events || !valid_event_context) {
-            if (!control_context) {
+            if (!has_backend_registration) {
                 return;
             }
             if (publisher_type == "kvcm") {
                 RTP_LLM_LOG_WARNING("HBM event publishing unavailable; retaining KVCM control heartbeats");
             }
-            publisher_context              = std::move(*control_context);
-            publisher_context.host_ip_port = kv_cache_config_.kv_cache_event_host_ip_port;
-            publisher_context.dp_rank      = static_cast<int32_t>(parallelism_config_.dp_rank);
-            publish_cache_events           = false;
+            publish_cache_events = false;
         }
         publisher_config.publish_cache_events = publish_cache_events;
 

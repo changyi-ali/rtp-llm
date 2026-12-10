@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <string>
@@ -498,12 +499,43 @@ BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t
     std::vector<TransferDescriptor>     descriptors;
     std::vector<EvictionTimingMetrics>  timings;
     EvictionBatchContext                eviction_batch_context;
+    EvictionHeap::ParentCandidateCursor cursor(*heapFor(group_set_id, source_tier));
+    const bool full_group = tree_->groupSets()[group_set_id]->groupType() == CacheGroupType::FULL;
+    std::unordered_map<TreeNode*, decltype(TreeNode::children)::const_iterator> next_source_child;
+    const auto admit_full_parent = [&](TreeNode* child) {
+        TreeNode* parent = child->parent;
+        if (!parent->parent || parent->is_resident) {
+            return;
+        }
+        const auto& resource = parent->group_set_resources[group_set_id];
+        if (resource.transfer_state != GroupSetTransferState::IDLE || resource.getTopTier() != source_tier) {
+            return;
+        }
+        if (parent->children.size() > 1) {
+            const auto& children   = parent->children;
+            const auto  has_source = [&](const auto& sibling) {
+                return sibling.second->group_set_resources[group_set_id].hasTier(source_tier);
+            };
+            // Consume one source-tier child per selection, regardless of the siblings' eviction order.
+            auto [parent_it, inserted] = next_source_child.try_emplace(parent, children.begin());
+            auto& next                 = parent_it->second;
+            if (inserted) {
+                next = std::find_if(next, children.end(), has_source);
+            }
+            next = std::find_if(std::next(next), children.end(), has_source);
+            if (next != children.end()) {
+                return;
+            }
+        }
+        cursor.addParentCandidate(parent, resource.candidate_meta);
+    };
     for (size_t victim_count = 0; victim_count < max_victim_count; ++victim_count) {
         auto eviction_desc = chooseVictim(group_set_id,
                                           source_tier,
                                           /*force_drop=*/false,
                                           &eviction_batch_context,
-                                          EvictionVictimTrigger::WATERMARK);
+                                          EvictionVictimTrigger::WATERMARK,
+                                          full_group ? &cursor : nullptr);
         if (!eviction_desc.has_value()) {
             break;
         }
@@ -519,6 +551,9 @@ BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t
         resource.eviction_access_seq = resource.candidate_meta.last_access_seq;
         resource.transfer_state      = GroupSetTransferState::EVICTING;
         tree_->refreshPublishedState(desc.node);
+        if (full_group && victim_count + 1 < max_victim_count) {
+            admit_full_parent(desc.node);
+        }
         descriptors.push_back(std::move(desc));
     }
     if (descriptors.empty()) {
@@ -678,7 +713,8 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t         
                                                                  Tier                  tier,
                                                                  bool                  force_drop,
                                                                  EvictionBatchContext* eviction_batch_context,
-                                                                 EvictionVictimTrigger trigger) {
+                                                                 EvictionVictimTrigger trigger,
+                                                                 EvictionHeap::ParentCandidateCursor* cursor) {
     EvictionHeap* heap = heapFor(group_set_id, tier);
     if (heap == nullptr) {
         return std::nullopt;
@@ -690,7 +726,7 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t         
             &eviction_victim_metrics_.at(trigger, tier, tree_->groupSets()[group_set_id]->groupType(), force_drop) :
             nullptr;
     if (counters != nullptr) {
-        counters->candidates_sum += heap->size();
+        counters->candidates_sum += heap->size() + (cursor ? cursor->parentCandidateCount() : 0);
     }
     const auto begin    = counters ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     bool       selected = false;
@@ -780,28 +816,45 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t         
         }
         return true;
     };
-    std::optional<EvictionEntry> entry;
-    while ((entry = heap->best(can_evict)).has_value()) {
-        if (isEvictable(entry->node, group_set_id, tier)) {
+    bool       from_parents = false;
+    const auto next_victim  = [&]() -> TreeNode* {
+        if (cursor == nullptr) {
+            const auto entry = heap->best(can_evict);
+            return entry ? entry->node : nullptr;
+        }
+        // Each candidate is visited once by this transfer batch.
+        while (TreeNode* node = cursor->takeNextCandidate(from_parents)) {
+            if (counters != nullptr) {
+                ++counters->scanned_candidates;
+            }
+            if (can_evict_uncached(node)) {
+                return node;
+            }
+        }
+        return nullptr;
+    };
+    TreeNode* node;
+    while ((node = next_victim()) != nullptr) {
+        if (from_parents || isEvictable(node, group_set_id, tier)) {
             break;
         }
         context.skip(EvictionVictimSkipReason::INVALID_CANDIDATE);
-        const GroupSetResource& resource = entry->node->group_set_resources[group_set_id];
+        const GroupSetResource& resource = node->group_set_resources[group_set_id];
         RTP_LLM_LOG_ERROR("invalid eviction candidate: node=%p key=%ld group_set_id=%zu source_tier=%s "
                           "top_tier=%s transfer_state=%d",
-                          static_cast<void*>(entry->node),
-                          entry->node->cache_key,
+                          static_cast<void*>(node),
+                          node->cache_key,
                           group_set_id,
                           tierName(tier),
                           tierName(resource.getTopTier()),
                           static_cast<int>(resource.transfer_state));
-        heap->erase(entry->node);
+        heap->erase(node);
     }
-    if (!entry.has_value()) {
+    if (node == nullptr) {
         return std::nullopt;
     }
 
-    GroupSetResource& resource    = entry->node->group_set_resources[group_set_id];
+    GroupSetResource& resource    = node->group_set_resources[group_set_id];
     Tier              target_tier = Tier::NONE;
     if (!force_drop) {
         if (tier == Tier::DEVICE && is_tier_enabled_(Tier::HOST)) {
@@ -810,7 +863,7 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t         
             target_tier = Tier::DISK;
         }
     }
-    TransferDescriptor victim(entry->node,
+    TransferDescriptor victim(node,
                               group_set_id,
                               /*path_index=*/0,
                               tier,

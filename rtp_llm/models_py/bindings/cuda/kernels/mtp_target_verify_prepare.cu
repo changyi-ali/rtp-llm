@@ -23,14 +23,14 @@ namespace {
 constexpr int kRowsPerLaunch    = 64;
 constexpr int kPrepareBlockSize = 256;
 
-// Keep the four-item radix sort specialization for the common 128-row batches.
+// Use a smaller block-sort capacity for the common batches of at most 128 rows.
 constexpr int kBudgetSmallBatch = 128;
 constexpr int kBudgetMaxBatch   = 256;
-constexpr int kBudgetMaxGamma   = 8;
+constexpr int kBudgetMaxGamma   = 16;
 
 struct DSparkBudgetedVerifyPrepare {
     const float*   rates;
-    const int32_t *anchors, *proposals, *history, *bases, *prefixes;
+    const int32_t *anchors, *proposals, *history, *bases, *prefixes, *candidate_lengths;
     int32_t *      valid_lengths, *tokens, *query_lengths, *lm_indexes, *output_history, *positions;
     int32_t *      owned_proposals, *dense_tokens, *dense_positions, *sequence_lengths_plus_1;
     int64_t*       packed_to_dense;
@@ -73,12 +73,14 @@ __global__ void mtpDSparkBudgetedVerifyPrepareKernel(DSparkBudgetedVerifyPrepare
     constexpr int kCapacity  = BatchCapacity * kBudgetMaxGamma;
     constexpr int kSortItems = kCapacity / kPrepareBlockSize;
     static_assert(BatchCapacity <= kPrepareBlockSize && kCapacity % kPrepareBlockSize == 0);
-    using BudgetSort = cub::BlockRadixSort<uint64_t, kPrepareBlockSize, kSortItems, uint32_t>;
+    using BudgetSort = cub::BlockRadixSort<uint32_t, kPrepareBlockSize, kSortItems, uint32_t>;
     union BudgetScratch {
         typename BudgetSort::TempStorage sort;
         BudgetScan::TempStorage          scan;
     };
 
+    static_assert(sizeof(BudgetScratch) + (kCapacity + BatchCapacity) * sizeof(uint32_t) <= 48 * 1024,
+                  "DSpARK budget kernel must fit the default per-block shared memory limit");
     __shared__ BudgetScratch scratch;
     __shared__ uint32_t      scores[kCapacity];
     __shared__ int32_t       lengths[BatchCapacity];
@@ -92,7 +94,7 @@ __global__ void mtpDSparkBudgetedVerifyPrepareKernel(DSparkBudgetedVerifyPrepare
                 products[pos] = pos < p.gamma ? budgetCleanRate(p.rates[row * p.gamma + pos]) : 1.0f;
             }
             // This is Torch2.11 ScanUtils.cuh's innermost Sklansky association,
-            // restricted to the first eight positions. In particular p3 is
+            // for these short rows. In particular p3 is
             // (r3*r2)*(r1*r0), rather than sequential multiplication.
 #pragma unroll
             for (int span = 1; span < kBudgetMaxGamma; span <<= 1) {
@@ -119,7 +121,7 @@ __global__ void mtpDSparkBudgetedVerifyPrepareKernel(DSparkBudgetedVerifyPrepare
     }
     __syncthreads();
     if (p.budget > 0) {
-        uint64_t keys[kSortItems];
+        uint32_t keys[kSortItems];
         uint32_t candidates[kSortItems];
 #pragma unroll
         for (int item = 0; item < kSortItems; ++item) {
@@ -127,8 +129,11 @@ __global__ void mtpDSparkBudgetedVerifyPrepareKernel(DSparkBudgetedVerifyPrepare
             const bool     live         = stable_index < p.batch * p.gamma;
             const int32_t  source = live ? order.rows[stable_index / p.gamma] * p.gamma + stable_index % p.gamma : 0;
             const uint32_t score  = live && (scores[source] & 0x7fffffffu) != 0 ? scores[source] : 0;
-            keys[item] =
-                live ? (static_cast<uint64_t>(score) << 32) | (0xffffffffu - static_cast<uint32_t>(stable_index)) : 0;
+            const bool     eligible =
+                live && (!p.candidate_lengths || stable_index % p.gamma < p.candidate_lengths[source / p.gamma]);
+            // CUB preserves input order for equal keys. Candidates are already in stable identity/position
+            // order. Rank invalid positions below valid zero scores and fit the largest sort in 48 KiB.
+            keys[item]       = eligible ? score + 1u : 0u;
             candidates[item] = source;
         }
         BudgetSort(scratch.sort).SortDescending(keys, candidates);
@@ -590,7 +595,8 @@ MtpDSparkBudgetedVerifyInputs tryMtpDSparkBudgetedVerifyPrepare(const torch::Ten
                                                                 int64_t                     total_draft_budget,
                                                                 cudaStream_t                stream,
                                                                 bool                        copy_proposals,
-                                                                bool                        allow_full_budget) {
+                                                                bool                        allow_full_budget,
+                                                                const torch::Tensor&        candidate_lengths) {
     if (!rates.defined() || !rates.is_cuda() || rates.scalar_type() != torch::kFloat32 || rates.dim() != 2
         || !rates.is_contiguous()) {
         return {};
@@ -604,6 +610,10 @@ MtpDSparkBudgetedVerifyInputs tryMtpDSparkBudgetedVerifyPrepare(const torch::Ten
         return tensor.defined() && tensor.is_cuda() && tensor.scalar_type() == torch::kInt32
                && tensor.device() == rates.device();
     };
+    TORCH_CHECK(!candidate_lengths.defined()
+                    || (eligible(candidate_lengths) && candidate_lengths.dim() == 1
+                        && candidate_lengths.numel() == batch && candidate_lengths.is_contiguous()),
+                "DSpARK candidate lengths must be contiguous int32 [B] on the proposal device");
     if (!eligible(anchors) || anchors.dim() != 1 || anchors.numel() != batch || !eligible(proposals)
         || proposals.dim() != 2 || proposals.size(0) != batch || proposals.size(1) != gamma || !eligible(prefix_lengths)
         || prefix_lengths.dim() != 1 || prefix_lengths.numel() != batch) {
@@ -652,6 +662,7 @@ MtpDSparkBudgetedVerifyInputs tryMtpDSparkBudgetedVerifyPrepare(const torch::Ten
     }
     DSparkBudgetedVerifyPrepare params{};
     params.rates           = rates.data_ptr<float>();
+    params.candidate_lengths       = candidate_lengths.defined() ? candidate_lengths.data_ptr<int32_t>() : nullptr;
     params.anchors         = anchors.data_ptr<int32_t>();
     params.proposals       = proposals.data_ptr<int32_t>();
     params.history         = history.defined() ? history.data_ptr<int32_t>() : nullptr;
@@ -688,7 +699,7 @@ MtpDSparkBudgetedVerifyInputs tryMtpDSparkBudgetedVerifyPrepare(const torch::Ten
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const auto cuda_stream = c10::cuda::getStreamFromExternal(stream, anchors.get_device());
-    for (const auto& source : {rates, anchors, proposals, history, position_bases, prefix_lengths}) {
+    for (const auto& source : {rates, anchors, proposals, history, position_bases, prefix_lengths, candidate_lengths}) {
         if (source.defined() && source.is_cuda()) {
             c10::cuda::CUDACachingAllocator::recordStream(source.storage().data_ptr(), cuda_stream);
         }

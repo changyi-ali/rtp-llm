@@ -22,6 +22,7 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor im
     V41ImageProcessorConfig,
     preprocess_image,
 )
+from rtp_llm.ops import MMPreprocessConfig, MultimodalInput
 from rtp_llm.utils.base_model_datatypes import MMUrlType
 
 
@@ -226,7 +227,9 @@ class DynamicBatchGpuTest(unittest.TestCase):
         payload = io.BytesIO()
         image.save(payload, format="PNG")
         expected, _, _, _, _ = preprocess_image(image, adapter.processor_config)
-        media = SimpleNamespace(url="test-image", mm_type=MMUrlType.IMAGE)
+        media = MultimodalInput(
+            "test-image", MMUrlType.IMAGE, torch.empty(0), MMPreprocessConfig()
+        )
         with mock.patch.object(
             vision, "load_image_source", return_value=io.BytesIO(payload.getvalue())
         ), mock.patch.object(

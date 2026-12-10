@@ -653,8 +653,8 @@ decorator==5.3.1 \
     --hash=sha256:4cbcdd55a6efadb9dbea26b858f4fb3264567b52d69ca0d25b721b553f60ea82 \
     --hash=sha256:f47fe6fdbd2edd623ecfe36875d37aba411624e2670dd395dddae1358689bb3c
     # via librosa
-deep-ep @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep-ep/deep_ep-2.1.0%2Ba56d615-2-cp310-cp310-linux_aarch64.whl \
-    --hash=sha256:4e7509a2ad6fd84d6f195fcac0aedc33f2a7c7b3965e777da821cb9d1cfc4787
+deep-ep @ https://search-ad.oss-cn-hangzhou-zmf-internal.aliyuncs.com/rtp-llm-deps/dsv41/deep-ep/nccl-2.32.6/1554f1f1a4c0aab37d1b337eb0e4302068eebc4ac04788489e5ebc404e9ba89b/deep_ep-2.1.0%2Ba56d615-4-cp310-cp310-linux_aarch64.whl \
+    --hash=sha256:1554f1f1a4c0aab37d1b337eb0e4302068eebc4ac04788489e5ebc404e9ba89b
     # via -r deps/requirements_cuda13_arm.txt
 distro==1.9.0 \
     --hash=sha256:2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed \
@@ -2297,9 +2297,9 @@ nvidia-ml-py==13.610.43 \
     # via
     #   flashinfer-python
     #   pynvml
-nvidia-nccl-cu13==2.30.4 \
-    --hash=sha256:534dbf3058cadb625f08ab0d17f1dffad3b961a2bfa360d66633fcf21be53f57 \
-    --hash=sha256:e99308a3a89fba78918d50886e81072a6c8b0b4199feb02c3903e63713a6525a
+nvidia-nccl-cu13==2.32.6 \
+    --hash=sha256:76e7aad00482092baf01e13e66f441d54c96b5cf1e3f143dee27db7f731d41ba \
+    --hash=sha256:ee63091d0c00f5a0419e04d7f59f6dd6ebd54b14931cb0f9e3a626b91243233d
     # via
     #   --override deps/requirements_cuda13_overrides.txt
     #   torch

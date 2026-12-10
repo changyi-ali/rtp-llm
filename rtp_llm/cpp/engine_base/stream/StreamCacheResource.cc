@@ -100,32 +100,6 @@ void StreamCacheResource::releaseResource() {
     resource_released_ = true;
 }
 
-void StreamCacheResource::publishCompletedDecode(size_t computed_end) {
-    if (!pdLoadReady() || !remoteCacheDecodePublicationEnabled() || resource_context_.role_type != RoleType::DECODE
-        || !resource_context_.cache_manager || !reuseCache() || stream_->hasErrorWithoutLock() || !computed_end
-        || !stream_->hasEventWithoutLock(StreamEvents::GenerateDone)) return;
-    auto& resource = *batch_kv_cache_resource_;
-    if (resource.batchSize() != 1 || resource.dspark_decode_publication_unit
-        || !resource.mayAttemptDecodePublication()) return;
-
-    auto& manager = *resource_context_.cache_manager;
-    const auto& config = manager.cacheConfig();
-    try {
-        // The storage plan owns its finalized keys. Local insertion still sees
-        // the allocator's original keys and block rows, including its tail policy.
-        const auto* append_only_source = stream_->maxBatchSize() == 1 && !stream_->hasNumBeams() ? &resource : nullptr;
-        block_tree_cache_detail::ScopeRollback clear_keys([&resource] { resource.decode_publication_keys.reset(); });
-        resource.decode_publication_keys = std::make_shared<const CacheKeysType>(buildDecodePublicationKeys(
-            *stream_->completeTokenIdsPtr(), config.seq_size_per_block, computed_end,
-            config.cache_key_hash_seed, append_only_source));
-        (void)manager.captureCompletedDecode(resource, computed_end, true);
-    } catch (const std::exception& error) {
-        RTP_LLM_LOG_WARNING("optional D publication failed before submission: %s", error.what());
-    } catch (...) {
-        RTP_LLM_LOG_WARNING("optional D publication failed before submission");
-    }
-}
-
 void StreamCacheResource::completePrefill() {
     if (prefill_completed_ || fake_inited_ || stream_->isFakeStream() || stream_->hasErrorWithoutLock() ||
         !pdLoadReady() || !resource_context_.cache_manager || batch_kv_cache_resource_->batchSize() == 0 ||
@@ -150,22 +124,20 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
 
     // NOTE: Currently only support releasing all blocks
     // Partial release (shrink) is not supported yet
-    int total_blocks = curBlocksNum();
+    int        total_blocks = curBlocksNum();
+    const bool has_blocks   = total_blocks > 0 || batch_kv_cache_resource_->hasAnyBlocks();
     RTP_LLM_CHECK(nums == total_blocks);
 
-    if (total_blocks > 0) {
+    if (has_blocks) {
         FreeInfo free_info{batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), stream_->streamId()};
-        if (pdLoadReady() && reuseCache() && !stream_->hasErrorWithoutLock()
+        if (total_blocks > 0 && pdLoadReady() && reuseCache() && !stream_->hasErrorWithoutLock()
             && stream_->getStatus() == StreamState::FINISHED) {
             const Tier target_tier = insertTarget();
             RTP_LLM_LOG_DEBUG("tryReleaseKVBlock: stream=%ld, inserting cache, curBlocksNum=%d, target_tier=%s",
                               stream_->streamId(),
                               total_blocks,
                               tierName(target_tier));
-            const bool dspark_publication = batch_kv_cache_resource_->dspark_decode_publication_unit != 0;
-            if (!dspark_publication && free_info.complete_token_ids->seqLength() > 0) {
-                publishCompletedDecode(free_info.complete_token_ids->seqLength() - 1);
-            }
+            const bool decode_publication = batch_kv_cache_resource_->decode_publication_unit != 0;
             if (target_tier != Tier::NONE) {
                 InsertInfo insert_info{batch_kv_cache_resource_,
                                        stream_->completeTokenIdsPtr(),
@@ -176,18 +148,18 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 size_t resident_prefix_length = 0;
                 resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             }
-            if (dspark_publication && remoteCacheDecodePublicationEnabled()
+            if (decode_publication && remoteCacheDecodePublicationEnabled()
                 && resource_context_.role_type == RoleType::DECODE
                 && stream_->hasEventWithoutLock(StreamEvents::GenerateDone)) {
                 try {
-                    if (resource_context_.cache_manager->tryDeferDSparkPublication(
+                    if (resource_context_.cache_manager->tryDeferDecodePublication(
                             free_info, stream_->maxBatchSize() == 1 && !stream_->hasNumBeams())) {
                         return total_blocks;
                     }
                 } catch (const std::exception& error) {
-                    RTP_LLM_LOG_WARNING("optional DSpark publication handoff failed: %s", error.what());
+                    RTP_LLM_LOG_WARNING("optional Decode publication handoff failed: %s", error.what());
                 } catch (...) {
-                    RTP_LLM_LOG_WARNING("optional DSpark publication handoff failed");
+                    RTP_LLM_LOG_WARNING("optional Decode publication handoff failed");
                 }
             }
         } else {
@@ -549,6 +521,11 @@ std::shared_ptr<AsyncContext> StreamCacheResource::takeLoadCompletionContext() {
     }
     notified_load_context_ = allocator_load_context_;
     return allocator_load_context_;
+}
+
+bool StreamCacheResource::hasDeferredKvAllocation() const {
+    const auto context = std::dynamic_pointer_cast<LoadAsyncContext>(allocator_load_context_);
+    return context && context->needBackendMatch();
 }
 
 bool StreamCacheResource::loadCacheDone() {

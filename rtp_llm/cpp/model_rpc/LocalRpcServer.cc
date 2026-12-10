@@ -450,6 +450,11 @@ grpc::Status LocalRpcServer::GenerateStreamCall(grpc::ServerContext*            
         phase_timing.request_id                  = generate_context.request_id;
         phase_timing.scheduler_enqueue_time_us   = time_info.scheduler_enqueue_time_us;
         phase_timing.can_run_time_us             = time_info.can_run_time_us;
+        phase_timing.prefill_pipeline = time_info.prefill_pipeline;
+        phase_timing.prefill_only = time_info.prefill_only;
+        phase_timing.prefill_load_admission_time_us = time_info.prefill_load_admission_time_us;
+        phase_timing.prefill_ready_publish_us = time_info.prefill_ready_publish_us;
+        phase_timing.prefill_candidate_join_us = time_info.prefill_candidate_join_us;
         phase_timing.kv_ready_time_us            = time_info.kv_ready_time_us;
         phase_timing.prefill_early_prepare_done_us = time_info.prefill_early_prepare_done_us;
         phase_timing.prefill_previous_release_us   = time_info.prefill_previous_release_us;

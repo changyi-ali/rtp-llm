@@ -115,6 +115,7 @@ class PromptTokenizer:
         self.special_tokens = {
             token["content"]: token["id"] for token in data["added_tokens"]
         }
+        self.added_token_ids = frozenset(self.special_tokens.values())
         data["added_tokens"] = []
         self.plain_tokenizer = Tokenizer.from_str(json.dumps(data))
         self.plain_tokenizer.no_padding()

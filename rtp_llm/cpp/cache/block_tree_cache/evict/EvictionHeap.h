@@ -4,6 +4,7 @@
 #include <functional>
 #include <optional>
 #include <set>
+#include <queue>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +30,8 @@ struct EvictionEntry {
 // count. upsert/erase/contains are all O(log N) with no stale entries.
 class EvictionHeap {
 public:
+    class ParentCandidateCursor;
+
     explicit EvictionHeap(EvictionPolicy policy);
 
     // Insert or replace a node's ordered entry from its candidate meta.
@@ -65,6 +68,41 @@ private:
     EvictionPolicy                                      policy_;
     OrderedSet                                          ordered_;
     std::unordered_map<TreeNode*, OrderedSet::iterator> index_;
+};
+
+// The cache mutex keeps the heap stable except for removals of already visited entries.
+class EvictionHeap::ParentCandidateCursor {
+public:
+    explicit ParentCandidateCursor(const EvictionHeap& heap): heap_(heap), next_heap_entry_(heap.ordered_.begin()) {}
+    ParentCandidateCursor(const ParentCandidateCursor&) = delete;
+
+    void addParentCandidate(TreeNode* node, const CandidateMeta& meta) {
+        parent_candidates_.push(heap_.makeEntry(node, meta));
+    }
+    TreeNode* takeNextCandidate(bool& from_parents) {
+        from_parents =
+            !parent_candidates_.empty()
+            && (next_heap_entry_ == heap_.ordered_.end() || EntryLess{}(parent_candidates_.top(), *next_heap_entry_));
+        if (from_parents) {
+            TreeNode* node = parent_candidates_.top().node;
+            parent_candidates_.pop();
+            return node;
+        }
+        return next_heap_entry_ == heap_.ordered_.end() ? nullptr : (next_heap_entry_++)->node;
+    }
+    size_t parentCandidateCount() const {
+        return parent_candidates_.size();
+    }
+
+private:
+    struct EntryGreater {
+        bool operator()(const EvictionEntry& a, const EvictionEntry& b) const {
+            return EntryLess{}(b, a);
+        }
+    };
+    const EvictionHeap&                                                          heap_;
+    OrderedSet::const_iterator                                                   next_heap_entry_;
+    std::priority_queue<EvictionEntry, std::vector<EvictionEntry>, EntryGreater> parent_candidates_;
 };
 
 }  // namespace rtp_llm

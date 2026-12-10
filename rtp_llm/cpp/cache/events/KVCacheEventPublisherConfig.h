@@ -47,7 +47,8 @@ struct KVCacheEventPublisherContext {
     int32_t pp_size           = 1;
     int32_t dp_rank           = 0;
     bool    use_mla           = false;
-    // Control-only mode replays the backend's exact registration schema.
+    // With a remote backend, both publishers register the same physical layout.
+    // The specs above still describe the logical components in HBM reports.
     std::string register_instance_request;
 };
 

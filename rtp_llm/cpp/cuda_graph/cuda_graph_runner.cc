@@ -2115,8 +2115,8 @@ void CudaGraphRunner::initCapture() {
                                         && !capture_range_.empty() && capture_range_.back() > 0
                                         && static_cast<size_t>(capture_range_.back()) <= max_bs_,
                                     "invalid fractional DSpARK capture geometry");
-            dspark_fractional_capacities_ =
-                makeDSparkFractionalCapacityTable(capture_range_, dspark_draft_rows_by_batch_);
+            dspark_fractional_capacities_ = makeDSparkFractionalCapacityTable(
+                capture_range_, dspark_draft_rows_by_batch_, dspark_ngram_neural_drafts_);
             max_bs_        = capture_range_.back();
             max_num_token_ = dspark_fractional_capacities_.back().token_capacity;
         } else {

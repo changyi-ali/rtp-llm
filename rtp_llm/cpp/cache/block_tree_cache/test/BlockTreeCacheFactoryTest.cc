@@ -2416,6 +2416,16 @@ TEST_F(BlockTreeCacheFactoryTest, DiskStagingBlockCountPropagatesAndValidates) {
     }
 }
 
+TEST_F(BlockTreeCacheFactoryTest, DefaultTransferBatchLimitReachesEvictorAndWorker) {
+    const auto config = makeSingleConfig();
+    auto allocator = initAllocator<CoordinatorCacheManager>(config);
+    auto cache = createBlockTreeCache(config, KVCacheConfig{}, allocator);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_EQ(cache->config().max_descriptors_per_transfer_batch, 64u);
+    EXPECT_EQ(cache->evictor_.max_descriptors_per_batch_, 64u);
+    EXPECT_EQ(cache->transfer_dispatcher_->per_rank_engine_->batchLimit(), 64u);
+}
+
 TEST_F(BlockTreeCacheFactoryTest, TransferBatchLimitPropagatesAndValidates) {
     const auto config = makeSingleConfig();
     {

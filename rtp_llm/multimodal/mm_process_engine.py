@@ -1209,6 +1209,33 @@ class MMProcessEngine:
                         inspection_handle=inspection_handle,
                         region=region,
                     )
+                    if (
+                        upload_log is not None
+                        and upload_log[0] is None
+                        and self._inspection.uploads_enabled()
+                    ):
+                        # A disabled check (or an already approved hit) has no
+                        # verdict to wait on. Only the access log joins the upload.
+                        token = current_network.set(
+                            getattr(self, "_media_network", None)
+                        )
+                        try:
+                            uploaded = self._inspection.begin_embedding_upload(
+                                work_items,
+                                cache_inputs or mm_inputs,
+                                request_id,
+                                external_request_id,
+                                deadline,
+                                upload_log[1],
+                                first_index=(
+                                    getattr(cache_claim[1], "upload_input_index", 0)
+                                    if cache_claim and cache_claim[2] == "miss"
+                                    else 0
+                                ),
+                            )
+                            upload_log = (uploaded, upload_log[1])
+                        finally:
+                            current_network.reset(token)
                     native_inspection = (
                         inspect_sources
                         and inspection_handle.supply_native_downloads(work_items)
@@ -1961,10 +1988,9 @@ class MMProcessEngine:
                             if cached_inspection_entries is not None:
                                 cached_inspection_entries.append((cache_key, entry))
                     if state == "miss":
-                        if producer_inspects:
-                            entry.upload_input_index = vit_media.input_index(
-                                mm_input, input_index
-                            )
+                        entry.upload_input_index = vit_media.input_index(
+                            mm_input, input_index
+                        )
                         entry.inspection_scope = caller_scope
                         entry.expects_greennet = producer_inspects
                         task = _AsyncComputeTask(cache_key, entry)

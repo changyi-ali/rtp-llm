@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <future>
 #include <functional>
@@ -22,6 +23,7 @@
 #include <list>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -63,6 +65,9 @@
 #include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
 
 namespace rtp_llm {
+namespace storage_backend_detail {
+void attachActiveWriteSettlement(std::shared_ptr<void> owner, void (*release)(void*) noexcept) noexcept;
+}  // namespace storage_backend_detail
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -233,7 +238,7 @@ public:
                     frozen->freeze();
                     owner->retainFrozenTask(prepared_slot);
                     try {
-                        RTP_LLM_LOG_WARNING("KVCM READ frozen: %s", frozen->debugString().c_str());
+                        RTP_LLM_LOG_DEBUG("KVCM READ frozen: %s", frozen->debugString().c_str());
                     } catch (...) {
                         // Diagnostics cannot undo already retained custody.
                     }
@@ -681,7 +686,7 @@ public:
                     workers, capacity, "remote_read", std::move(read_queue_wait_observer));
                 rank_write_pool_ = std::make_unique<BlockTreeTaskPool>(
                     workers, capacity, "remote_write", std::move(write_queue_wait_observer));
-            } else if (parallelism_config_.tp_size == 1 && !broadcast_manager_) {
+            } else if (parallelism_config_.tp_size == 1 && (!broadcast_manager_ || decode_publication_enabled_)) {
                 local_payload_pool_ = std::make_unique<BlockTreeTaskPool>(
                     kv_cache_config_.kvcm_asyncwrapper_thread_num, capacity, "remote_payload");
             }
@@ -999,6 +1004,78 @@ public:
             coordinated->finalizeForForget();
     }
 
+    struct DecodeQuarantineHeadroomState {
+        std::mutex                                                                mutex;
+        std::unordered_map<std::string, size_t>                                   reserved_by_tag;
+        std::unordered_map<std::string, std::unordered_map<BlockIdxType, size_t>> reserved_block_refs_by_tag;
+        size_t                                                                    reserved_total{0};
+    };
+
+    struct DecodeQuarantineHeadroomLease {
+        const std::shared_ptr<DecodeQuarantineHeadroomState>                 state;
+        const std::vector<std::pair<std::string, std::vector<BlockIdxType>>> blocks_by_tag;
+        std::atomic<bool>                                                    active{false};
+
+        DecodeQuarantineHeadroomLease(std::shared_ptr<DecodeQuarantineHeadroomState>              state_in,
+                                      std::vector<std::pair<std::string, std::vector<BlockIdxType>>> blocks_by_tag_in):
+            state(std::move(state_in)), blocks_by_tag(std::move(blocks_by_tag_in)) {}
+        DecodeQuarantineHeadroomLease(const DecodeQuarantineHeadroomLease&) = delete;
+        DecodeQuarantineHeadroomLease& operator=(const DecodeQuarantineHeadroomLease&) = delete;
+        ~DecodeQuarantineHeadroomLease() noexcept {
+            reset();
+        }
+
+        void activate() noexcept {
+            active.store(true, std::memory_order_release);
+        }
+
+        static void releaseFromVoid(void* raw) noexcept {
+            if (raw) {
+                static_cast<DecodeQuarantineHeadroomLease*>(raw)->reset();
+            }
+        }
+
+        static void recomputeTotalsNoLock(DecodeQuarantineHeadroomState& state) noexcept {
+            size_t total = 0;
+            for (const auto& [tag, refs] : state.reserved_block_refs_by_tag) {
+                const size_t tag_count = refs.size();
+                const auto   tag_it    = state.reserved_by_tag.find(tag);
+                if (tag_it != state.reserved_by_tag.end()) {
+                    tag_it->second = tag_count;
+                }
+                total += tag_count;
+            }
+            state.reserved_total = total;
+        }
+
+        void reset() noexcept {
+            if (!state || !active.exchange(false, std::memory_order_acq_rel)) {
+                return;
+            }
+            // Hold a stack lock without dropping `state` while locked, so
+            // `state->mutex` cannot be destroyed before `~lock_guard` unlocks.
+            std::lock_guard<std::mutex> lock(state->mutex);
+            for (const auto& [tag, blocks] : blocks_by_tag) {
+                const auto refs_it = state->reserved_block_refs_by_tag.find(tag);
+                if (refs_it == state->reserved_block_refs_by_tag.end()) {
+                    continue;
+                }
+                for (const auto block : blocks) {
+                    const auto blk_it = refs_it->second.find(block);
+                    if (blk_it == refs_it->second.end()) {
+                        continue;
+                    }
+                    if (blk_it->second > 1) {
+                        --blk_it->second;
+                    } else {
+                        refs_it->second.erase(blk_it);
+                    }
+                }
+            }
+            recomputeTotalsNoLock(*state);
+        }
+    };
+
     struct WritePublication {
         kv_cache_manager::WriteLocation location;
         // Pointers refer into location.locations, which stays in this object through settlement.
@@ -1017,7 +1094,277 @@ public:
     };
 
     bool allowsWrite(const StorageRequest& request) const noexcept {
-        return kvcm::allowsPublication(decode_publication_enabled_, is_decode_role_, request.decode_completion);
+        return kvcm::allowsPublication(decode_publication_enabled_, is_decode_role_, request.decode_completion)
+               && !(request.decode_completion && decodePublicationCircuitBroken());
+    }
+
+    bool decodePublicationCircuitBroken() const noexcept {
+        return decode_publication_circuit_broken_.load(std::memory_order_acquire);
+    }
+
+    static void checkOrFailSafeDecodeWrite(bool condition, bool decode_fail_safe, const char* message) {
+        if (condition) {
+            return;
+        }
+        if (decode_fail_safe) {
+            throw StorageOperationBufferSafeFailure(message);
+        }
+        RTP_LLM_CHECK_WITH_INFO(false, "%s", message);
+    }
+
+    template<typename MessageFn>
+    static void checkOrFailSafeDecodeWrite(bool condition, bool decode_fail_safe, MessageFn&& make_message) {
+        if (condition) {
+            return;
+        }
+        const std::string message = make_message();
+        if (decode_fail_safe) {
+            throw StorageOperationBufferSafeFailure(message);
+        }
+        RTP_LLM_CHECK_WITH_INFO(false, "%s", message.c_str());
+    }
+
+    static double resolvePoolFrozenAbortLowerRatio(const DeviceBlockPoolPtr& pool, double fallback_lower) {
+        if (!pool) {
+            return fallback_lower;
+        }
+        const double configured = pool->configuredFrozenAbortLowerRatio();
+        if (!std::isfinite(configured) || configured < 0.0 || configured > 1.0) {
+            return fallback_lower;
+        }
+        return configured;
+    }
+
+    // Prevents Decode publication itself (single oversized writes or concurrent Decode bursts)
+    // from exceeding per-pool or aggregate FROZEN abort thresholds; independent noexcept
+    // post-timeout freezes from unrelated BTC/read tasks remain subject to the configured health abort.
+    std::shared_ptr<DecodeQuarantineHeadroomLease>
+    tryReserveDecodeQuarantineHeadroom(const StorageRequest& request, const std::vector<size_t>& key_indices) {
+        std::unordered_map<std::string, std::unordered_set<BlockIdxType>> blocks_by_tag;
+        const auto* peers = request.decode_peer_blocks.get();
+        for (const size_t key_idx : key_indices) {
+            for (const auto& handle : request.handles.at(key_idx)) {
+                if (isNullBlockIdx(handle.block)) {
+                    continue;
+                }
+                auto& blocks = blocks_by_tag[handle.tag];
+                blocks.insert(handle.block);
+                if (peers) {
+                    const auto found = peers->find(handle.tag);
+                    if (found != peers->end() && key_idx < found->second.size()) {
+                        for (const auto block : found->second[key_idx]) {
+                            if (!isNullBlockIdx(block)) {
+                                blocks.insert(block);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(headroom_state_->mutex);
+        if (decodePublicationCircuitBroken()) {
+            throw StorageOperationBufferSafeFailure("Decode publication circuit breaker tripped before write submission");
+        }
+        struct TagCheck {
+            std::string               tag;
+            DeviceBlockPoolPtr        pool;
+            std::vector<BlockIdxType> candidate_blocks;
+            std::vector<BlockIdxType> new_candidate_blocks;
+            size_t                    pool_frozen{0};
+        };
+        std::vector<TagCheck> tag_checks;
+        tag_checks.reserve(blocks_by_tag.size());
+        size_t total_new_blocks_all = 0;
+        for (const auto& [tag, blocks] : blocks_by_tag) {
+            if (blocks.empty()) {
+                continue;
+            }
+            const auto pool_it = pools_by_tag_.find(tag);
+            checkOrFailSafeDecodeWrite(pool_it != pools_by_tag_.end() && pool_it->second != nullptr,
+                                       /*decode_fail_safe=*/true,
+                                       "Decode publication references unknown block pool");
+            const auto& pool = pool_it->second;
+            TagCheck entry;
+            entry.tag  = tag;
+            entry.pool = pool;
+            entry.candidate_blocks.reserve(blocks.size());
+            const auto refs_it = headroom_state_->reserved_block_refs_by_tag.find(tag);
+            for (const auto block : blocks) {
+                checkOrFailSafeDecodeWrite(pool->validBlock(block),
+                                           /*decode_fail_safe=*/true,
+                                           "Decode publication references invalid block index");
+                entry.candidate_blocks.push_back(block);
+                if (refs_it == headroom_state_->reserved_block_refs_by_tag.end()
+                    || refs_it->second.find(block) == refs_it->second.end()) {
+                    entry.new_candidate_blocks.push_back(block);
+                }
+            }
+            total_new_blocks_all += entry.new_candidate_blocks.size();
+            tag_checks.push_back(std::move(entry));
+        }
+
+        // Slow path helper: reads physical FROZEN count and unfrozen status of `reserved` and
+        // `new_candidates` atomically under one IBlockPool::mutex_ acquisition, eliminating ABA.
+        auto measure_pool_exact = [&](const std::string&               tag,
+                                      const DeviceBlockPoolPtr&        pool,
+                                      const std::vector<BlockIdxType>* new_candidates) -> IBlockPool::FrozenHeadroomSnapshot {
+            static const BlockIdList kEmptyBlocks;
+            BlockIdList              reserved_blocks;
+            const auto               refs_it = headroom_state_->reserved_block_refs_by_tag.find(tag);
+            if (refs_it != headroom_state_->reserved_block_refs_by_tag.end() && !refs_it->second.empty()) {
+                reserved_blocks.reserve(refs_it->second.size());
+                for (const auto& [reserved_block, ref_count] : refs_it->second) {
+                    (void)ref_count;
+                    reserved_blocks.push_back(reserved_block);
+                }
+            }
+            return pool->frozenHeadroomSnapshot(reserved_blocks, new_candidates ? *new_candidates : kEmptyBlocks);
+        };
+
+        std::unordered_map<std::string, size_t> cached_pool_frozen;
+        cached_pool_frozen.reserve(tag_checks.size());
+        for (auto& entry : tag_checks) {
+            const auto   total_it   = pool_total_blocks_.find(entry.tag);
+            const size_t pool_total =
+                total_it != pool_total_blocks_.end() ? total_it->second : entry.pool->totalBlocksNum();
+            const auto   lower_it   = pool_frozen_abort_lower_ratios_.find(entry.tag);
+            const double pool_lower =
+                lower_it != pool_frozen_abort_lower_ratios_.end() ? lower_it->second :
+                                                                    cache_config_.block_pool_frozen_abort_lower_ratio;
+            entry.pool_frozen             = entry.pool->referencedBlocksNum(BlockTreeRefType::FROZEN);
+            cached_pool_frozen[entry.tag] = entry.pool_frozen;
+            if (pool_lower <= 0.0 || pool_total == 0) {
+                continue;
+            }
+            const auto   refs_it               = headroom_state_->reserved_block_refs_by_tag.find(entry.tag);
+            const size_t existing_reserved_all =
+                refs_it != headroom_state_->reserved_block_refs_by_tag.end() ? refs_it->second.size() : 0;
+            const size_t conservative_pool =
+                entry.pool_frozen + existing_reserved_all + entry.new_candidate_blocks.size();
+            if (static_cast<double>(conservative_pool) / static_cast<double>(pool_total) <= pool_lower) {
+                continue;
+            }
+            if (entry.pool_frozen == 0) {
+                throw StorageOperationBufferSafeFailure(
+                    "Decode write exceeds per-pool FROZEN headroom for tag=" + entry.tag);
+            }
+            const auto exact = measure_pool_exact(entry.tag, entry.pool, &entry.new_candidate_blocks);
+            entry.pool_frozen             = exact.frozen_blocks;
+            cached_pool_frozen[entry.tag] = exact.frozen_blocks;
+            const size_t projected = exact.frozen_blocks + exact.unfrozen_reserved + exact.unfrozen_candidates;
+            if (static_cast<double>(projected) / static_cast<double>(pool_total) > pool_lower) {
+                throw StorageOperationBufferSafeFailure(
+                    "Decode write exceeds per-pool FROZEN headroom for tag=" + entry.tag);
+            }
+        }
+
+        if (!tag_checks.empty() && parallelism_config_.tp_rank == 0 && quarantine_abort_ratio_ > 0.0
+            && total_device_block_count_ > 0) {
+            size_t current_total_frozen = 0;
+            for (const auto& [tag, pool] : pools_by_tag_) {
+                if (!pool) {
+                    continue;
+                }
+                const auto cached_it = cached_pool_frozen.find(tag);
+                current_total_frozen += cached_it != cached_pool_frozen.end() ?
+                                            cached_it->second :
+                                            pool->referencedBlocksNum(BlockTreeRefType::FROZEN);
+            }
+            const size_t conservative_total =
+                current_total_frozen + headroom_state_->reserved_total + total_new_blocks_all;
+            const long double threshold =
+                static_cast<long double>(total_device_block_count_) * quarantine_abort_ratio_;
+            if (static_cast<long double>(conservative_total) > threshold) {
+                if (current_total_frozen == 0) {
+                    throw StorageOperationBufferSafeFailure(
+                        "Decode write exceeds aggregate quarantine FROZEN headroom");
+                }
+                size_t exact_total_frozen              = 0;
+                size_t total_existing_unfrozen_reserved = 0;
+                size_t total_new_unfrozen              = 0;
+                for (const auto& [tag, pool] : pools_by_tag_) {
+                    if (!pool) {
+                        continue;
+                    }
+                    const std::vector<BlockIdxType>* new_candidates = nullptr;
+                    for (const auto& entry : tag_checks) {
+                        if (entry.tag == tag) {
+                            new_candidates = &entry.new_candidate_blocks;
+                            break;
+                        }
+                    }
+                    const auto exact = measure_pool_exact(tag, pool, new_candidates);
+                    exact_total_frozen               += exact.frozen_blocks;
+                    total_existing_unfrozen_reserved += exact.unfrozen_reserved;
+                    total_new_unfrozen               += exact.unfrozen_candidates;
+                }
+                const size_t projected_total =
+                    exact_total_frozen + total_existing_unfrozen_reserved + total_new_unfrozen;
+                if (static_cast<long double>(projected_total) > threshold) {
+                    throw StorageOperationBufferSafeFailure(
+                        "Decode write exceeds aggregate quarantine FROZEN headroom");
+                }
+            }
+        }
+
+        // Retain every candidate page in the lease—including pages currently frozen by another
+        // owner—so headroom stays reserved if that owner unfreezes while this write is pending.
+        std::vector<std::pair<std::string, std::vector<BlockIdxType>>> lease_blocks_by_tag;
+        lease_blocks_by_tag.reserve(tag_checks.size());
+        for (auto& entry : tag_checks) {
+            if (!entry.candidate_blocks.empty()) {
+                lease_blocks_by_tag.emplace_back(std::move(entry.tag), std::move(entry.candidate_blocks));
+            }
+        }
+        // Allocate the lease before mutating per-block refcounts, and roll back any
+        // already-applied increments if a hash table insertion throws bad_alloc.
+        auto lease = std::make_shared<DecodeQuarantineHeadroomLease>(
+            headroom_state_, std::move(lease_blocks_by_tag));
+        size_t applied_tags   = 0;
+        size_t applied_blocks = 0;
+        block_tree_cache_detail::ScopeRollback undo_refs([&] {
+            for (size_t ti = 0; ti < lease->blocks_by_tag.size(); ++ti) {
+                if (ti > applied_tags) {
+                    break;
+                }
+                const auto& [tag, tag_blocks] = lease->blocks_by_tag[ti];
+                const auto refs_it = headroom_state_->reserved_block_refs_by_tag.find(tag);
+                if (refs_it == headroom_state_->reserved_block_refs_by_tag.end()) {
+                    continue;
+                }
+                const size_t limit = (ti == applied_tags) ? applied_blocks : tag_blocks.size();
+                for (size_t bi = 0; bi < limit; ++bi) {
+                    const auto blk_it = refs_it->second.find(tag_blocks[bi]);
+                    if (blk_it == refs_it->second.end()) {
+                        continue;
+                    }
+                    if (blk_it->second > 1) {
+                        --blk_it->second;
+                    } else {
+                        refs_it->second.erase(blk_it);
+                    }
+                }
+            }
+            DecodeQuarantineHeadroomLease::recomputeTotalsNoLock(*headroom_state_);
+        });
+        for (size_t ti = 0; ti < lease->blocks_by_tag.size(); ++ti) {
+            applied_tags   = ti;
+            applied_blocks = 0;
+            const auto& [tag, tag_blocks] = lease->blocks_by_tag[ti];
+            const auto refs_it = headroom_state_->reserved_block_refs_by_tag.find(tag);
+            checkOrFailSafeDecodeWrite(refs_it != headroom_state_->reserved_block_refs_by_tag.end(),
+                                       /*decode_fail_safe=*/true,
+                                       "Decode headroom state missing pool registration");
+            for (size_t bi = 0; bi < tag_blocks.size(); ++bi) {
+                ++refs_it->second[tag_blocks[bi]];
+                applied_blocks = bi + 1;
+            }
+        }
+        DecodeQuarantineHeadroomLease::recomputeTotalsNoLock(*headroom_state_);
+        undo_refs.dismiss();
+        lease->activate();
+        return lease;
     }
 
     bool write(const StorageRequest& request, WriteCompletion done = {}, WritePinFilter retain_pins = {}) {
@@ -1086,9 +1433,13 @@ public:
         // transaction only; no benchmark flag may disable P's normal cache path.
         if (!allowsWrite(request))
             return false;
-        RTP_LLM_CHECK_WITH_INFO(parallelism_config_.tp_rank == 0,
-                                "KVCM metadata write must run on tp rank 0, got %ld",
-                                parallelism_config_.tp_rank);
+        const bool decode_fail_safe = decode_publication_enabled_ && request.decode_completion;
+        checkOrFailSafeDecodeWrite(parallelism_config_.tp_rank == 0,
+                                   decode_fail_safe,
+                                   [&] {
+                                       return "KVCM metadata write must run on tp rank 0, got "
+                                              + std::to_string(parallelism_config_.tp_rank);
+                                   });
         RTP_LLM_CHECK(request.keys != nullptr && request.keys->size() == request.handles.size());
         const size_t valid_keys_size = request.keys->size();
         if (valid_keys_size == 0) {
@@ -1114,8 +1465,9 @@ public:
         });
         CacheKeysType                          keys(request.keys->begin(), request.keys->begin() + valid_keys_size);
         std::vector<std::string>               location_spec_group_names;
-        RTP_LLM_CHECK_WITH_INFO(group_policy_->getNeedWriteGroups(request, valid_keys_size, location_spec_group_names),
-                                "KVCM write group selection failed");
+        checkOrFailSafeDecodeWrite(group_policy_->getNeedWriteGroups(request, valid_keys_size, location_spec_group_names),
+                                   decode_fail_safe,
+                                   "KVCM write group selection failed");
         const std::string trace_id      = nextTraceId("write", write_trace_sequence_);
         const auto        meta_trace_id = request.request_id ? std::to_string(*request.request_id) : trace_id;
         (void)remainingTimeout(request, "before StartWrite");
@@ -1133,7 +1485,7 @@ public:
                                                      request.block_origins,
                                                      /*refresh_existing_prefill=*/!is_decode_role_);
         }();
-        RTP_LLM_CHECK_WITH_INFO(success, "KVCM StartWrite failed");
+        checkOrFailSafeDecodeWrite(success, decode_fail_safe, "KVCM StartWrite failed");
         publication.start_acknowledged = true;
         auto& write_location = publication.location;
         write_location = std::move(allocation);
@@ -1157,12 +1509,15 @@ public:
             auto& actual_uri_gather = publication.actual_uris;
             actual_uri_gather.resize(requests.size());
             initializeRequests(requests, REMOTE_OPERATION_WRITE, trace_id);
-            publication.key_indices = unmaskedKeyIndices(write_location.block_mask, valid_keys_size);
+            publication.key_indices = unmaskedKeyIndices(write_location.block_mask, valid_keys_size, decode_fail_safe);
             const auto& key_indices = publication.key_indices;
-            RTP_LLM_CHECK_WITH_INFO(key_indices.size() == write_location.locations.size(),
-                                    "KVCM write mask/location mismatch: keys=%zu locations=%zu",
-                                    key_indices.size(),
-                                    write_location.locations.size());
+            checkOrFailSafeDecodeWrite(
+                key_indices.size() == write_location.locations.size(),
+                decode_fail_safe,
+                [&] {
+                    return "KVCM write mask/location mismatch: keys=" + std::to_string(key_indices.size())
+                           + " locations=" + std::to_string(write_location.locations.size());
+                });
             if (retain_pins)
                 retain_pins(key_indices);
             if (write_location.locations.empty()) {
@@ -1189,14 +1544,55 @@ public:
                 return false;
             }
             const auto& spec_info = group_policy_->spec_info_map();
+            std::vector<std::string_view> expected_specs;
+            std::vector<std::string_view> actual_specs;
+            std::unordered_map<int32_t, const std::vector<BlockIdxType>*> validated_peer_rows;
+            validated_peer_rows.reserve(group_policy_->groups().size());
+            std::unordered_set<BlockIdxType> seen_peer_blocks;
             for (size_t location_idx = 0; location_idx < write_location.locations.size(); ++location_idx) {
                 const size_t key_idx = key_indices[location_idx];
+                validated_peer_rows.clear();
+                if (decode_fail_safe) {
+                    expected_specs.clear();
+                    for (const auto& [spec_name, spec] : spec_info) {
+                        const bool present =
+                            !spec.group_ids.empty()
+                            && std::all_of(spec.group_ids.begin(), spec.group_ids.end(), [&](int32_t group_id) {
+                                   const auto group_it = group_policy_->groups().find(group_id);
+                                   return group_it != group_policy_->groups().end()
+                                          && findHandle(request.handles[key_idx], group_it->second.tag) != nullptr;
+                               });
+                        if (present) {
+                            expected_specs.emplace_back(spec_name);
+                        }
+                    }
+                    actual_specs.clear();
+                    actual_specs.reserve(write_location.locations[location_idx].size());
+                    for (const auto& location_spec : write_location.locations[location_idx]) {
+                        actual_specs.emplace_back(location_spec.spec_name);
+                    }
+                    std::sort(actual_specs.begin(), actual_specs.end());
+                    checkOrFailSafeDecodeWrite(
+                        !expected_specs.empty() && actual_specs == expected_specs,
+                        decode_fail_safe,
+                        [&] {
+                            return "KVCM write location row spec set mismatch at key=" + std::to_string(key_idx)
+                                   + " expected=" + std::to_string(expected_specs.size())
+                                   + " actual=" + std::to_string(actual_specs.size());
+                        });
+                }
                 for (auto& location_spec : write_location.locations[location_idx]) {
                     const auto info = spec_info.find(location_spec.spec_name);
-                    RTP_LLM_CHECK_WITH_INFO(
-                        info != spec_info.end(), "KVCM write has unknown spec [%s]", location_spec.spec_name.c_str());
+                    checkOrFailSafeDecodeWrite(
+                        info != spec_info.end(),
+                        decode_fail_safe,
+                        [&] { return "KVCM write has unknown spec [" + location_spec.spec_name + "]"; });
+                    checkOrFailSafeDecodeWrite(
+                        info->second.tp_rank >= 0 && static_cast<size_t>(info->second.tp_rank) < requests.size(),
+                        decode_fail_safe,
+                        [&] { return "KVCM write spec rank out of range for [" + location_spec.spec_name + "]"; });
                     const size_t rank   = static_cast<size_t>(info->second.tp_rank);
-                    auto*        remote = requests.at(rank).mutable_remote_request();
+                    auto*        remote = requests[rank].mutable_remote_request();
                     remote->add_uris(location_spec.uri);
 
                     if (merge_full_specs_)
@@ -1204,16 +1600,78 @@ public:
                     for (const auto group_id : info->second.group_ids) {
                         const auto&               group  = group_policy_->groups().at(group_id);
                         const StorageBlockHandle* handle = findHandle(request.handles[key_idx], group.tag);
-                        RTP_LLM_CHECK_WITH_INFO(handle != nullptr,
-                                                "KVCM write has no source handle for key=%zu tag=%s",
-                                                key_idx,
-                                                group.tag.c_str());
+                        checkOrFailSafeDecodeWrite(
+                            handle != nullptr,
+                            decode_fail_safe,
+                            [&] {
+                                return "KVCM write has no source handle for key=" + std::to_string(key_idx)
+                                       + " tag=" + group.tag;
+                            });
                         remote->add_group_tags(group.tag);
                         auto block = handle->block;
-                        if (request.decode_peer_blocks) {
-                            const auto found = request.decode_peer_blocks->find(group.tag);
-                            if (found != request.decode_peer_blocks->end() && !found->second.at(key_idx).empty())
-                                block = found->second.at(key_idx).at(rank);
+                        const bool require_sharded_peers =
+                            decode_fail_safe && target_physical_shards_ > 1 && group.is_full && requests.size() > 1;
+                        auto [row_it, need_validate] = validated_peer_rows.try_emplace(group_id, nullptr);
+                        if (need_validate) {
+                            if (require_sharded_peers) {
+                                checkOrFailSafeDecodeWrite(request.decode_peer_blocks != nullptr,
+                                                           decode_fail_safe,
+                                                           "KVCM write missing sharded Decode peer blocks");
+                            }
+                            if (request.decode_peer_blocks) {
+                                const auto found = request.decode_peer_blocks->find(group.tag);
+                                if (require_sharded_peers) {
+                                    checkOrFailSafeDecodeWrite(found != request.decode_peer_blocks->end(),
+                                                               decode_fail_safe,
+                                                               "KVCM write missing sharded Decode peer tag");
+                                }
+                                if (found != request.decode_peer_blocks->end()) {
+                                    checkOrFailSafeDecodeWrite(
+                                        key_idx < found->second.size(),
+                                        decode_fail_safe,
+                                        "KVCM write decode peer row out of range");
+                                    const auto& candidate_row = found->second[key_idx];
+                                    if (require_sharded_peers) {
+                                        checkOrFailSafeDecodeWrite(candidate_row.size() == requests.size(),
+                                                                   decode_fail_safe,
+                                                                   "KVCM write sharded Decode peer row size mismatch");
+                                        checkOrFailSafeDecodeWrite(
+                                            candidate_row.front() == handle->block,
+                                            decode_fail_safe,
+                                            "KVCM write sharded Decode peer lead block mismatch");
+                                        seen_peer_blocks.clear();
+                                        seen_peer_blocks.reserve(candidate_row.size());
+                                        for (const auto peer_block : candidate_row) {
+                                            checkOrFailSafeDecodeWrite(
+                                                seen_peer_blocks.insert(peer_block).second,
+                                                decode_fail_safe,
+                                                "KVCM write sharded Decode peer row contains duplicate block");
+                                        }
+                                    }
+                                    if (!candidate_row.empty()) {
+                                        if (decode_fail_safe && !require_sharded_peers) {
+                                            checkOrFailSafeDecodeWrite(
+                                                candidate_row.size() == requests.size(),
+                                                decode_fail_safe,
+                                                "KVCM write replicated Decode peer row size mismatch");
+                                            for (const auto peer_block : candidate_row) {
+                                                checkOrFailSafeDecodeWrite(
+                                                    peer_block == handle->block,
+                                                    decode_fail_safe,
+                                                    "KVCM write replicated Decode peer block mismatch");
+                                            }
+                                        }
+                                        row_it->second = &candidate_row;
+                                    }
+                                }
+                            }
+                        }
+                        if (row_it->second != nullptr) {
+                            checkOrFailSafeDecodeWrite(
+                                rank < row_it->second->size(),
+                                decode_fail_safe,
+                                "KVCM write decode peer rank out of range");
+                            block = (*row_it->second)[rank];
                         }
                         remote->add_block_ids(block);
                     }
@@ -1225,6 +1683,12 @@ public:
             block_tree_cache_detail::ScopeRollback broadcast_timer(
                 [&] { collector.remote_write_broadcast_time_us = elapsedTimeUs(broadcast_start); });
             check_write_admission();
+            auto headroom_lease =
+                decode_fail_safe ? tryReserveDecodeQuarantineHeadroom(request, key_indices) : nullptr;
+            if (headroom_lease) {
+                storage_backend_detail::attachActiveWriteSettlement(
+                    headroom_lease, &DecodeQuarantineHeadroomLease::releaseFromVoid);
+            }
             if (!request.decode_completion)
                 (void)remainingTimeout(request, "before write dispatch");
 
@@ -1232,8 +1696,12 @@ public:
                 // From this point a payload may be accepted before the submitter
                 // returns. Only completion can prove source safety afterwards.
                 auto prepare_completion = [&](auto collect) {
-                    WriteResult finish = [this, async_write, collect = std::move(collect), &request, start](
-                                             bool on_worker) {
+                    WriteResult finish = [this,
+                                          async_write,
+                                          collect        = std::move(collect),
+                                          headroom_lease = std::move(headroom_lease),
+                                          &request,
+                                          start](bool on_worker) {
                         auto& write = *async_write;
                         std::lock_guard<std::mutex> settlement_lock(write.settlement_mutex);
                         if (write.settlement_started)
@@ -1249,9 +1717,16 @@ public:
                         try {
                             auto responses = collect(touched, sdk_failed);
                             // Only the business worker may publish or abort the write.
-                            if (!on_worker)
+                            if (!on_worker) {
+                                if (headroom_lease) {
+                                    headroom_lease->reset();
+                                }
                                 std::rethrow_exception(buffer_safe_failure_);
+                            }
                             publishWrite(request, write, write.sessionId(), responses, write.key_indices);
+                            if (headroom_lease) {
+                                headroom_lease->reset();
+                            }
                         } catch (...) {
                             if (on_worker) {
                                 // Starts true above; only the completed collect
@@ -1327,12 +1802,13 @@ public:
         auto&                                    collector         = write.collector;
         static const kv_cache_manager::Locations empty_locations;
         bool                                     has_actual_uri = false;
+        const bool decode_fail_safe = decode_publication_enabled_ && request.decode_completion;
         for (size_t rank = 0; rank < responses.size(); ++rank) {
             const auto& actual_uris = responses[rank].remote_response().actual_uris();
-            RTP_LLM_CHECK_WITH_INFO(actual_uris.empty()
-                                        || static_cast<size_t>(actual_uris.size()) == actual_uri_gather[rank].size(),
-                                    "KVCM write returned a partial actual URI vector for rank=%zu",
-                                    rank);
+            checkOrFailSafeDecodeWrite(
+                actual_uris.empty() || static_cast<size_t>(actual_uris.size()) == actual_uri_gather[rank].size(),
+                decode_fail_safe,
+                [&] { return "KVCM write returned a partial actual URI vector for rank=" + std::to_string(rank); });
             for (int uri_idx = 0; uri_idx < actual_uris.size(); ++uri_idx) {
                 if (!actual_uris[uri_idx].empty()) {
                     has_actual_uri                                             = true;
@@ -1346,9 +1822,14 @@ public:
             const auto                             stage_start = Clock::now();
             block_tree_cache_detail::ScopeRollback timer(
                 [&] { collector.remote_finish_write_time_us += elapsedTimeUs(stage_start); });
-            RTP_LLM_CHECK_WITH_INFO(
-                finishSession(request, write, write_location.locations.size(), actual_locations, false),
-                "KVCM FinishWrite failed");
+            const bool finished =
+                finishSession(request, write, write_location.locations.size(), actual_locations, false);
+            if (!finished) {
+                if (decode_publication_enabled_ && request.decode_completion) {
+                    throw StorageOperationBufferSafeFailure("KVCM FinishWrite failed");
+                }
+                RTP_LLM_CHECK_WITH_INFO(false, "KVCM FinishWrite failed");
+            }
         }
         collector.remote_write_cache_block_num = static_cast<int64_t>(write_location.locations.size());
         collector.remote_write_fail_qps        = false;
@@ -1463,48 +1944,148 @@ public:
         if (tags.empty()) {
             return true;
         }
-        setCudaDevice();
+        if (peer >= 0) {
+            if (!trySetCudaDevice()) {
+                return false;
+            }
+        } else {
+            setCudaDevice();
+        }
         if (peer < 0) {
             if (!group_policy_->genBlockBuffers(tags, blocks, buffers)) {
                 return false;
             }
         } else {
+            if (target_physical_shards_ <= 0 || target_prefill_tp_ <= 0 || cache_config_.seq_size_per_block <= 0
+                || cache_config_.seq_size_per_block > std::numeric_limits<int>::max() / target_physical_shards_
+                || peer >= target_prefill_tp_) {
+                return false;
+            }
             CPSlotMapper mapper(0, target_physical_shards_, cache_config_.seq_size_per_block);
             buffers.reserve(blocks.size());
             // One immutable geometry lookup per distinct tag, not per page.
-            std::unordered_map<std::string, std::pair<std::vector<int>, size_t>> geometry;
+            struct TagGeometry {
+                std::vector<std::pair<int, size_t>> layers;
+                size_t                              expected_wire_bytes{0};
+                CpBlockSliceMode                    slice_mode{CpBlockSliceMode::NONE};
+                size_t                              payload_bytes{0};
+            };
+            std::unordered_map<std::string, TagGeometry> geometry;
             geometry.reserve(group_policy_->groups().size());
             for (size_t member = 0; member < blocks.size(); ++member) {
                 const auto& tag = tags[member];
                 auto [cached, inserted] = geometry.try_emplace(tag);
                 if (inserted) {
-                    cached->second.first = cache_config_.layerIdsForGroup(tag);
+                    const auto& topo_groups = cache_config_.topology().groups();
+                    const auto  topo_it =
+                        std::find_if(topo_groups.begin(), topo_groups.end(), [&](const auto& entry) {
+                            return entry.tag == tag;
+                        });
+                    if (topo_it == topo_groups.end()) {
+                        return false;
+                    }
+                    cached->second.slice_mode = mapper.layoutForGroup(cache_config_, tag).slice;
+                    if (mapper.isSharded() && cached->second.slice_mode != CpBlockSliceMode::NONE) {
+                        if (peer >= target_physical_shards_ || topo_it->spec == nullptr) {
+                            return false;
+                        }
+                        if (cached->second.slice_mode != CpBlockSliceMode::EQUAL_BYTES) {
+                            cached->second.payload_bytes = topo_it->spec->k_block_payload_bytes();
+                            if (cached->second.payload_bytes == 0
+                                || cached->second.payload_bytes % static_cast<size_t>(target_physical_shards_) != 0) {
+                                return false;
+                            }
+                        }
+                    }
+                    const auto layer_ids = cache_config_.layerIdsForGroup(tag);
+                    cached->second.layers.reserve(layer_ids.size());
+                    for (int layer : layer_ids) {
+                        const auto&  physical    = cache_config_.physicalGroupForLayer(layer, tag);
+                        const size_t kv_bytes    = physical.kvBlockStrideBytes();
+                        const size_t scale_bytes = physical.kvScaleStrideBytes();
+                        if (scale_bytes > std::numeric_limits<size_t>::max() - kv_bytes) {
+                            return false;
+                        }
+                        const size_t layer_stride = kv_bytes + scale_bytes;
+                        if (layer_stride == 0) {
+                            return false;
+                        }
+                        if (mapper.isSharded() && cached->second.slice_mode == CpBlockSliceMode::EQUAL_BYTES
+                            && layer_stride % static_cast<size_t>(target_physical_shards_) != 0) {
+                            return false;
+                        }
+                        cached->second.layers.emplace_back(layer, layer_stride);
+                    }
                     const auto& groups = group_policy_->groups();
                     const auto group = std::find_if(groups.begin(), groups.end(), [&](const auto& entry) {
                         return entry.second.tag == tag;
                     });
-                    cached->second.second = group == groups.end() ? publicationWireBytes(tag) :
-                                                                 group->second.block_size_bytes;
+                    cached->second.expected_wire_bytes = group == groups.end() ? publicationWireBytes(tag) :
+                                                                                 group->second.block_size_bytes;
                 }
-                const auto& layer_ids = cached->second.first;
+                const auto& geom = cached->second;
                 buffers.emplace_back();
                 auto& iovs = buffers.back().iovs;
-                iovs.reserve(layer_ids.size() * 2);
+                iovs.reserve(geom.layers.size() * 2);
                 size_t bytes = 0;
-                for (int layer : layer_ids) {
-                    const auto parts =
-                        mapper.sliceBlockForPeer(cache_config_, tag, file_resolver_(layer, tag, blocks[member]), peer);
-                    for (const auto& part : parts) {
-                        if (!part.is_cuda || !part.addr || !part.size_bytes
-                            || part.size_bytes > std::numeric_limits<size_t>::max() - bytes) {
+                for (const auto& [layer, layer_stride] : geom.layers) {
+                    auto raw_parts = file_resolver_(layer, tag, blocks[member]);
+                    if (mapper.isSharded() && geom.slice_mode != CpBlockSliceMode::NONE) {
+                        if (raw_parts.size() != 1 || !raw_parts[0].is_cuda || raw_parts[0].addr == nullptr
+                            || raw_parts[0].size_bytes == 0) {
                             return false;
                         }
-                        iovs.push_back({kv_cache_manager::MemoryType::GPU, part.addr, part.size_bytes, false});
-                        bytes += part.size_bytes;
+                        const size_t cp_size = static_cast<size_t>(target_physical_shards_);
+                        size_t       slice_bytes = 0;
+                        if (geom.slice_mode == CpBlockSliceMode::EQUAL_BYTES) {
+                            if (raw_parts[0].size_bytes != layer_stride) {
+                                return false;
+                            }
+                            slice_bytes = layer_stride / cp_size;
+                        } else {
+                            if (raw_parts[0].size_bytes > layer_stride) {
+                                return false;
+                            }
+                            slice_bytes = geom.payload_bytes / cp_size;
+                        }
+                        const size_t peer_idx = static_cast<size_t>(peer);
+                        if (slice_bytes == 0 || slice_bytes > raw_parts[0].size_bytes
+                            || peer_idx > (raw_parts[0].size_bytes - slice_bytes) / slice_bytes) {
+                            return false;
+                        }
+                        const auto parts =
+                            mapper.sliceBlockForPeer(cache_config_, tag, std::move(raw_parts), static_cast<size_t>(peer));
+                        for (const auto& part : parts) {
+                            if (!part.is_cuda || !part.addr || !part.size_bytes
+                                || part.size_bytes > std::numeric_limits<size_t>::max() - bytes) {
+                                return false;
+                            }
+                            iovs.push_back({kv_cache_manager::MemoryType::GPU, part.addr, part.size_bytes, false});
+                            bytes += part.size_bytes;
+                        }
+                    } else {
+                        if (raw_parts.empty()) {
+                            return false;
+                        }
+                        size_t layer_bytes = 0;
+                        for (const auto& part : raw_parts) {
+                            if (!part.is_cuda || !part.addr || !part.size_bytes
+                                || part.size_bytes > std::numeric_limits<size_t>::max() - layer_bytes) {
+                                return false;
+                            }
+                            layer_bytes += part.size_bytes;
+                        }
+                        if (layer_bytes != layer_stride || layer_bytes > std::numeric_limits<size_t>::max() - bytes) {
+                            return false;
+                        }
+                        for (const auto& part : raw_parts) {
+                            iovs.push_back({kv_cache_manager::MemoryType::GPU, part.addr, part.size_bytes, false});
+                        }
+                        bytes += layer_bytes;
                     }
                 }
                 // Reuse the registered native/MTP wire size, as the P path does.
-                if (bytes != cached->second.second) {
+                if (bytes != geom.expected_wire_bytes) {
                     RTP_LLM_LOG_WARNING("Decode wire size mismatch tag=%s", tag.c_str());
                     return false;
                 }
@@ -1877,6 +2458,35 @@ public:
                                size_t                            block_count,
                                const StorageQuarantineBreakdown& breakdown) noexcept {
         reportQuarantineMetrics(generation, task_count, block_count, breakdown);
+        if (decode_publication_enabled_ && is_decode_role_ && task_count > 0) {
+            size_t write_quarantine_tasks = 0;
+            for (const auto& reason_counts : breakdown[1]) {
+                write_quarantine_tasks += reason_counts.task_count;
+            }
+            const double trip_ratio = quarantine_abort_ratio_ > 0.0 ? std::min(0.05, quarantine_abort_ratio_ * 0.5) : 0.05;
+            double max_pool_frozen_ratio = 0.0;
+            bool   ratio_tripped         = false;
+            for (const auto& [tag, pool] : pools_by_tag_) {
+                (void)tag;
+                const size_t total = pool ? pool->totalBlocksNum() : 0;
+                if (total > 0) {
+                    const size_t frozen = pool->referencedBlocksNum(BlockTreeRefType::FROZEN);
+                    const double ratio  = static_cast<double>(frozen) / static_cast<double>(total);
+                    max_pool_frozen_ratio = std::max(max_pool_frozen_ratio, ratio);
+                    if (ratio >= trip_ratio && (total >= 16 || write_quarantine_tasks >= 2)) {
+                        ratio_tripped = true;
+                    }
+                }
+            }
+            if (write_quarantine_tasks > 0 && (ratio_tripped || write_quarantine_tasks >= 8)) {
+                if (!decode_publication_circuit_broken_.exchange(true, std::memory_order_acq_rel)) {
+                    RTP_LLM_LOG_ERROR(
+                        "Decode publication circuit breaker tripped: write_quarantine_tasks=%zu "
+                        "max_pool_frozen_ratio=%.4f trip_ratio=%.4f; disabling further decode publications to protect KV pools",
+                        write_quarantine_tasks, max_pool_frozen_ratio, trip_ratio);
+                }
+            }
+        }
         if (task_count > 0 && parallelism_config_.tp_rank == 0 && quarantine_abort_ratio_ > 0.0
             && total_device_block_count_ > 0) {
             // Block counters retain per-task pins; capacity and the aggregate
@@ -2195,9 +2805,13 @@ private:
         });
         registration_tags_.clear();
         pools_by_tag_.clear();
+        pool_frozen_abort_lower_ratios_.clear();
+        pool_total_blocks_.clear();
         std::vector<kvcm::ClientWrapper::PoolRegistration>  registrations;
         std::vector<std::string>                            registration_tags;
         std::unordered_map<std::string, DeviceBlockPoolPtr> pools_by_tag;
+        std::unordered_map<std::string, double>             pool_frozen_abort_lower_ratios;
+        std::unordered_map<std::string, size_t>             pool_total_blocks;
         std::unordered_set<const DeviceBlockPool*>          unique_pools;
         size_t                                              total_device_block_count = 0;
         registrations.reserve(ordered_groups.size());
@@ -2210,8 +2824,8 @@ private:
                 RTP_LLM_LOG_ERROR("KVCM group %d has no valid registration span", group_id);
                 return {};
             }
+            const size_t pool_block_count = pool->totalBlocksNum();
             if (unique_pools.emplace(pool.get()).second) {
-                const size_t pool_block_count = pool->totalBlocksNum();
                 if (pool_block_count > std::numeric_limits<size_t>::max() - total_device_block_count) {
                     RTP_LLM_LOG_ERROR("KVCM total device block capacity overflow");
                     return {};
@@ -2272,6 +2886,15 @@ private:
                              use_gdr ? "gdr" : "standard",
                              registration_size);
             pools_by_tag.emplace(tag, pool);
+            double fallback_lower = cache_config_.block_pool_frozen_abort_lower_ratio;
+            if (std::isfinite(kv_cache_config_.block_pool_frozen_abort_lower_ratio)
+                && kv_cache_config_.block_pool_frozen_abort_lower_ratio > 0.0) {
+                fallback_lower = fallback_lower > 0.0
+                    ? std::min(fallback_lower, kv_cache_config_.block_pool_frozen_abort_lower_ratio)
+                    : kv_cache_config_.block_pool_frozen_abort_lower_ratio;
+            }
+            pool_frozen_abort_lower_ratios[tag] = resolvePoolFrozenAbortLowerRatio(pool, fallback_lower);
+            pool_total_blocks[tag]              = pool_block_count;
             const int peers = decode_publication_enabled_ && is_decode_role_ ? target_prefill_tp_ : 1;
             for (int peer = 0; peer < peers; ++peer) {
                 auto wire_registration               = registration;
@@ -2284,9 +2907,22 @@ private:
                 registrations.push_back(std::move(wire_registration));
             }
         }
-        pools_by_tag_             = std::move(pools_by_tag);
-        registration_tags_        = std::move(registration_tags);
-        total_device_block_count_ = total_device_block_count;
+        pools_by_tag_                   = std::move(pools_by_tag);
+        pool_frozen_abort_lower_ratios_ = std::move(pool_frozen_abort_lower_ratios);
+        pool_total_blocks_              = std::move(pool_total_blocks);
+        {
+            std::lock_guard<std::mutex> lock(headroom_state_->mutex);
+            headroom_state_->reserved_by_tag.clear();
+            headroom_state_->reserved_block_refs_by_tag.clear();
+            headroom_state_->reserved_total = 0;
+            for (const auto& [tag, pool] : pools_by_tag_) {
+                (void)pool;
+                headroom_state_->reserved_by_tag.emplace(tag, 0);
+                headroom_state_->reserved_block_refs_by_tag.emplace(tag, std::unordered_map<BlockIdxType, size_t>{});
+            }
+        }
+        registration_tags_              = std::move(registration_tags);
+        total_device_block_count_       = total_device_block_count;
         return registrations;
     }
 
@@ -2566,18 +3202,21 @@ private:
         }
     }
 
-    std::vector<size_t> unmaskedKeyIndices(const kv_cache_manager::BlockMask& mask, size_t key_count) const {
+    std::vector<size_t> unmaskedKeyIndices(const kv_cache_manager::BlockMask& mask,
+                                           size_t                             key_count,
+                                           bool                               decode_fail_safe = false) const {
         std::vector<size_t> result;
         std::visit(
             [&](const auto& value) {
                 using T = std::decay_t<decltype(value)>;
                 if constexpr (std::is_same_v<T, kv_cache_manager::BlockMaskOffset>) {
-                    RTP_LLM_CHECK_WITH_INFO(value <= key_count, "KVCM write offset exceeds key count");
+                    checkOrFailSafeDecodeWrite(value <= key_count, decode_fail_safe, "KVCM write offset exceeds key count");
                     for (size_t key = static_cast<size_t>(value); key < key_count; ++key) {
                         result.push_back(key);
                     }
                 } else {
-                    RTP_LLM_CHECK_WITH_INFO(value.size() == key_count, "KVCM write mask size mismatch");
+                    checkOrFailSafeDecodeWrite(
+                        value.size() == key_count, decode_fail_safe, "KVCM write mask size mismatch");
                     for (size_t key = 0; key < value.size(); ++key) {
                         if (!value[key]) {
                             result.push_back(key);
@@ -2598,7 +3237,9 @@ private:
     void dispatchLocalPeers(std::vector<FunctionRequestPB> requests, const StorageRequest& request,
         bool& touched, PrepareCompletion prepare_completion, std::shared_ptr<kvcm::PayloadDispatchProof> proof) {
         touched = false;
-        RTP_LLM_CHECK(local_payload_pool_ && proof && !requests.empty());
+        if (!local_payload_pool_ || !proof || requests.empty()) {
+            throw StorageOperationBufferSafeFailure("KVCM decode local dispatch missing payload pool or requests");
+        }
         using Context = PayloadResult::WorkerRpcContext;
         std::vector<std::shared_ptr<Context>> contexts;
         auto operations = std::make_shared<std::vector<PayloadBuffers>>(requests.size());
@@ -2613,9 +3254,15 @@ private:
             operation.uris.assign(remote.uris().begin(), remote.uris().end());
             operation.tags.assign(remote.group_tags().begin(), remote.group_tags().end());
             operation.blocks.assign(remote.block_ids().begin(), remote.block_ids().end());
-            for (const auto& uri : remote.uris()) RTP_LLM_CHECK(uri.compare(0, 7, "pace://") == 0);
-            RTP_LLM_CHECK_WITH_INFO(prepareBlockBuffers(remote, operation.tags, operation.blocks,
-                operation.buffers, static_cast<int>(peer)), "invalid D source layout");
+            for (const auto& uri : remote.uris()) {
+                if (uri.compare(0, 7, "pace://") != 0) {
+                    throw StorageOperationBufferSafeFailure("KVCM decode write returned non-pace URI: " + uri);
+                }
+            }
+            if (!prepareBlockBuffers(
+                    remote, operation.tags, operation.blocks, operation.buffers, static_cast<int>(peer))) {
+                throw StorageOperationBufferSafeFailure("invalid D source layout");
+            }
             auto* response = context->response.mutable_remote_response();
             response->set_payload_buffer_safe(true);
             response->set_transfer_status(REMOTE_TRANSFER_STATUS_FAILED);
@@ -2639,8 +3286,8 @@ private:
                 auto& response = *context->response.mutable_remote_response();
                 bool source_touched = false;
                 try {
-                    setCudaDevice();
-                    if (!backend_.remoteCacheEnabled()) response.set_transfer_status(REMOTE_TRANSFER_STATUS_FAILED);
+                    if (!trySetCudaDevice() || !backend_.remoteCacheEnabled())
+                        response.set_transfer_status(REMOTE_TRANSFER_STATUS_FAILED);
                     else executePayload(context->request.remote_request(), response, task, &source_touched, nullptr,
                                         proof.get(), &operations->at(peer));
                 } catch (...) {
@@ -2674,11 +3321,31 @@ private:
 
     template<typename Completion>
     static void onPayloadDone(const std::shared_ptr<PayloadResult>& result, Completion complete) {
+        std::shared_ptr<std::optional<Completion>> pending;
         try {
-            result->onDone(complete);
+            pending = std::make_shared<std::optional<Completion>>(std::move(complete));
+            result->onDone([pending]() mutable {
+                if (pending && *pending) {
+                    Completion fn = std::move(**pending);
+                    pending->reset();
+                    fn();
+                }
+            });
+            return;
         } catch (...) {
+            if (pending && !*pending) {
+                // Inline completion already claimed the callback and threw before
+                // settlement; propagate so the submitting caller settles the task.
+                throw;
+            }
             // Registration failed. Keep the submitting worker until the results are available.
             (void)result->waitDone(/*timeout_ms=*/0, /*fatal_on_error=*/false);
+            if (pending && *pending) {
+                Completion fn = std::move(**pending);
+                pending->reset();
+                fn();
+                return;
+            }
             complete();
         }
     }
@@ -2939,6 +3606,25 @@ private:
         return validateResponses(std::move(responses), 1, source_may_be_touched);
     }
 
+    bool trySetCudaDevice() const {
+        const int expected = static_cast<int>(parallelism_config_.local_rank);
+        int       current  = -1;
+        const auto get_err = cudaGetDevice(&current);
+        if (get_err != cudaSuccess) {
+            RTP_LLM_LOG_WARNING("KVCM decode cudaGetDevice failed status=%d", static_cast<int>(get_err));
+            return false;
+        }
+        if (current != expected) {
+            const auto set_err = cudaSetDevice(expected);
+            if (set_err != cudaSuccess) {
+                RTP_LLM_LOG_WARNING(
+                    "KVCM decode cudaSetDevice(%d) failed status=%d", expected, static_cast<int>(set_err));
+                return false;
+            }
+        }
+        return true;
+    }
+
     void setCudaDevice() const {
         const int expected = static_cast<int>(parallelism_config_.local_rank);
         int       current  = -1;
@@ -3009,6 +3695,8 @@ private:
     std::optional<ControlConfig>                        control_config_;
     std::vector<std::string>                            registration_tags_;
     std::unordered_map<std::string, DeviceBlockPoolPtr> pools_by_tag_;
+    std::unordered_map<std::string, double>             pool_frozen_abort_lower_ratios_;
+    std::unordered_map<std::string, size_t>             pool_total_blocks_;
     size_t                                              total_device_block_count_{0};
     double                                              quarantine_abort_ratio_{0.0};
     mutable std::mutex                                  quarantine_metrics_mutex_;
@@ -3024,6 +3712,9 @@ private:
     const CacheTopology*  topology_           = nullptr;
     bool                  has_swa_            = false;
     bool                  merge_full_specs_   = false;
+    std::atomic<bool>     decode_publication_circuit_broken_{false};
+    std::shared_ptr<DecodeQuarantineHeadroomState> headroom_state_{
+        std::make_shared<DecodeQuarantineHeadroomState>()};
     const int32_t         default_query_type_ = static_cast<int32_t>(kv_cache_manager::QueryType::QT_PREFIX_MATCH);
 };
 
@@ -3209,12 +3900,14 @@ std::vector<std::shared_ptr<FrozenTask>> KVCMStorageBackend::frozenTasks() const
 
 namespace rtp_llm {
 std::shared_ptr<StorageCompletionAdmission> KVCMStorageBackend::reserveDecodePublication(size_t bytes) {
-    return remoteCacheEnabled() ? impl_->reserveDecodePublication(bytes) : nullptr;
+    return remoteCacheEnabled() && !impl_->decodePublicationCircuitBroken()
+               ? impl_->reserveDecodePublication(bytes)
+               : nullptr;
 }
 
 bool KVCMStorageBackend::canStartDecodePublication(const BatchKVCacheResource& resource) const {
-    return remoteCacheEnabled() && Clock::now() < resource.decodePublicationDeadline(operationTimeout())
-           && resource.mayAttemptDecodePublication();
+    return remoteCacheEnabled() && !impl_->decodePublicationCircuitBroken()
+           && Clock::now() < resource.decodePublicationDeadline(operationTimeout());
 }
 
 StorageWriteTask KVCMStorageBackend::prepareCompletedDecodeWrite(
@@ -3236,40 +3929,38 @@ bool KVCMStorageBackend::enqueueCompletedDecode(const BatchKVCacheResource& reso
         [this, prepare_source = std::move(prepare_source), computed_end, deadline] {
             const auto source = prepare_source();
             if (!source) return StorageWriteTask{};
-            return prepareCompletedDecodeWrite(*source, computed_end, deadline, source->dspark_release_admission);
+            return prepareCompletedDecodeWrite(*source, computed_end, deadline, source->decode_release_admission);
         },
         deadline);
 }
 
-bool KVCMStorageBackend::captureCompletedDecode(const BatchKVCacheResource& resource, size_t end, bool finished) {
+bool KVCMStorageBackend::captureCompletedDecodeForTest(const BatchKVCacheResource& resource, size_t end, bool finished) {
     // A progress callback is intentionally a no-op: no GPU query, pin or copy.
     if (!finished)
         return true;
-    if (!remoteCacheEnabled()) {
+    if (!canStartDecodePublication(resource)) {
         onRemoteCacheSkipped("write");
         return true;
     }
     try {
-        if (!resource.beginDecodePublication()) return true;
-        block_tree_cache_detail::ScopeRollback end_preparing([&resource] { resource.endDecodePublication(); });
         const auto deadline = resource.decodePublicationDeadline(operationTimeout());
         bool admitted = false;
-        if (resource.dspark_decode_publication_unit) {
-            if (resource.dspark_release_provenance_lost || !resource.decode_endpoint
+        if (resource.decode_publication_unit) {
+            if (resource.decode_release_provenance_lost || !resource.decode_endpoint
                 || resource.batchSize() != 1) {
                 return true;
             }
-            // Reserve the FULL prefix and verified STATE/SWA pages before
+            // Reserve the FULL response and verified STATE/SWA pages before
             // handing their pins to the storage queue.
             const auto bytes = resource.decode_endpoint->retained_page_bytes;
-            auto admission = resource.dspark_release_admission ? resource.dspark_release_admission
+            auto admission = resource.decode_release_admission ? resource.decode_release_admission
                                                               : reserveDecodePublication(bytes);
             if (!admission) {
                 RTP_LLM_LOG_WARNING("DTOP_GPU admission=rejected retained_bytes=%zu",
                                     bytes);
                 return true;
             }
-            // The existing writer fence ran before EOS. Pass the retained
+            // The existing writer fence ran before query release. Pass the retained
             // allocation owners and finalized keys, with no live stream/table
             // reference, so release can run as soon as we enqueue.
             auto snapshot = std::make_shared<BatchKVCacheResource>();
@@ -3278,7 +3969,8 @@ bool KVCMStorageBackend::captureCompletedDecode(const BatchKVCacheResource& reso
             if (!snapshot->decode_publication_keys) {
                 snapshot->decode_publication_keys = std::make_shared<const CacheKeysType>(resource.cacheKeys(0));
             }
-            snapshot->decode_endpoint = resource.decode_endpoint;
+            snapshot->decode_start            = resource.decode_start;
+            snapshot->decode_endpoint         = resource.decode_endpoint;
             if (const auto handoff = resource.prefillComputedEnd()) snapshot->recordPrefillComputedEnd(*handoff);
             admitted = enqueuePlannedWrite(
                 [this, snapshot = std::move(snapshot), admission = std::move(admission), end, deadline] {
@@ -3290,7 +3982,6 @@ bool KVCMStorageBackend::captureCompletedDecode(const BatchKVCacheResource& reso
             if (!task) return true;
             admitted = write(std::move(task));
         }
-        if (admitted) resource.decodeCompletionSubmitted() = true; // Before fallible logging after admission.
         RTP_LLM_LOG_DEBUG("DTOP_GPU EOS_queued=%d computed_end=%zu", static_cast<int>(admitted), end);
     } catch (const std::exception& error) {
         RTP_LLM_LOG_ERROR("DTOP_GPU EOS admission failed; no publication claimed: %s", error.what());

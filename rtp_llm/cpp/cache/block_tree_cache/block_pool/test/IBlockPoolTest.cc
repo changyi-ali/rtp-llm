@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/IBlockPool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <future>
@@ -725,6 +726,59 @@ TEST(IBlockPoolTest, CapacityNotificationsOnlyPublishReleasedCapacityOutsidePool
     pool->decTreeRef(*block, BlockTreeRefType::CACHE);
     EXPECT_EQ(notifications, 3u);
     EXPECT_EQ(pool->freeBlocksNum(), 3u);
+}
+
+TEST(IBlockPoolTest, FrozenHeadroomSnapshotIsAtomicAcrossConcurrentUnfreezeAndRefreeze) {
+    auto pool = makeInitializedPool(/*physical_block_count=*/21, BlockPoolType::HOST, 0.3, 0.4);
+    ASSERT_EQ(pool->totalBlocksNum(), 20u);
+    auto blocks = pool->malloc(5);
+    ASSERT_TRUE(blocks.has_value());
+    pool->incTreeRef(*blocks, BlockTreeRefType::CACHE);
+    for (size_t i = 0; i < 4; ++i) {
+        pool->freezeBlock((*blocks)[i]);
+    }
+    ASSERT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 4u);
+
+    std::atomic<bool>   stop{false};
+    std::atomic<size_t> toggles{0};
+    std::thread         toggler([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            pool->decTreeRef((*blocks)[0], BlockTreeRefType::FROZEN);
+            pool->freezeBlock((*blocks)[0]);
+            ++toggles;
+        }
+    });
+    struct JoinGuard {
+        std::atomic<bool>& stop_flag;
+        std::thread&       worker;
+        ~JoinGuard() {
+            stop_flag.store(true);
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    } join_guard{stop, toggler};
+
+    while (toggles.load() == 0) {
+        std::this_thread::yield();
+    }
+    const BlockIdList reserved{(*blocks)[0]};
+    const BlockIdList candidates{(*blocks)[4]};
+    for (int iter = 0; iter < 5000; ++iter) {
+        const auto snapshot = pool->frozenHeadroomSnapshot(reserved, candidates);
+        EXPECT_TRUE(snapshot.frozen_blocks == 3u || snapshot.frozen_blocks == 4u);
+        EXPECT_EQ(snapshot.unfrozen_candidates, 1u);
+        EXPECT_EQ(snapshot.frozen_blocks + snapshot.unfrozen_reserved + snapshot.unfrozen_candidates, 5u);
+    }
+
+    stop.store(true);
+    toggler.join();
+    EXPECT_GT(toggles.load(), 0u);
+    for (size_t i = 0; i < 4; ++i) {
+        pool->decTreeRef((*blocks)[i], BlockTreeRefType::FROZEN);
+    }
+    pool->decTreeRef(*blocks, BlockTreeRefType::CACHE);
+    EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
 }
 
 }  // namespace rtp_llm

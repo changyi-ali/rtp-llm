@@ -700,6 +700,9 @@ std::vector<uint64_t> FullOtherGroupPolicy::reachableAggregateMasks() const {
             full_linear_mask |= group.group_name_bithash;
         }
     }
+    // Retaining FULL-only (e.g., when DSpARK decode release rejects state/LINEAR
+    // publication) must always be a valid aggregate write mask.
+    masks.insert(valid_full_bithash_);
     // A complete LINEAR state can precede SWA materialization. Register that
     // partial write shape; readers still require the complete SWA window.
     masks.insert(full_linear_mask);

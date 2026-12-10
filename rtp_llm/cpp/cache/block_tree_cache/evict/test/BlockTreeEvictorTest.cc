@@ -1249,6 +1249,100 @@ TEST_F(HostDiskWatermarkTest, ByteLimitBoundsDescriptorsWithinEachBatch) {
     EXPECT_EQ(env_.pendingReleaseCount(), 0u);
 }
 
+TEST(BlockTreeEvictorFullBatchTest, DeviceParentRequiresAllChildrenInThisBatchAndNoRequestRef) {
+    MultiGroupAsyncEvictionEnvironment env;
+    ASSERT_TRUE(env.init());
+    auto&      group  = *env.groups_[0];
+    const auto blocks = allocateDeviceBlocksForTest(group, 3, BlockTreeRefType::CACHE);
+    ASSERT_EQ(blocks.size(), 3u);
+    std::vector<std::vector<GroupSetResource>> path(2, std::vector<GroupSetResource>(env.groups_.size()));
+    path[0][0]    = makeResource(Tier::DEVICE, blocks[0][0]);
+    path[1][0]    = makeResource(Tier::DEVICE, blocks[1][0]);
+    auto inserted = env.tree_->insertNode({1, 2}, path, false, false);
+    ASSERT_EQ(inserted.inserted_nodes.size(), 2u);
+    auto* parent = inserted.inserted_nodes.front();
+    env.evictor_->onInserted(inserted);
+    path[0][0] = {};
+    path[1][0] = makeResource(Tier::DEVICE, blocks[2][0]);
+    env.evictor_->onInserted(env.tree_->insertNode({1, 3}, path, false, false));
+    unreferenceDeviceBlocksForTest(group, blocks, BlockTreeRefType::CACHE);
+    auto submit = [&](size_t limit) {
+        std::lock_guard<std::mutex> lock(env.cache_mutex_);
+        return env.evictor_->batchEvictLocked(0, Tier::DEVICE, limit).scheduled_count;
+    };
+    auto complete = [&](size_t batch, bool success) {
+        env.task_pool_->waitForIdle();
+        ASSERT_TRUE(env.transfer_engine_->completeBatch(batch, success));
+        env.task_pool_->waitForIdle();
+    };
+
+    // A child already in flight in a different batch must not promote its parent.
+    ASSERT_EQ(submit(1), 1u);
+    ASSERT_EQ(submit(3), 1u);
+    complete(0, false);
+    complete(1, false);
+    EXPECT_EQ(env.evictor_->candidateCount(0, Tier::DEVICE), 2u);
+
+    env.device_pools_[0]->incRef(blocks[0][0]);
+    ASSERT_EQ(submit(3), 2u);
+    complete(2, false);
+    env.device_pools_[0]->decRef(blocks[0][0]);
+
+    ASSERT_EQ(submit(3), 3u);
+    complete(3, false);
+    EXPECT_EQ(env.evictor_->candidateCount(0, Tier::DEVICE), 2u);
+    EXPECT_EQ(env.host_pools_[0]->usedBlocksNum(), 0u);
+
+    ASSERT_EQ(submit(3), 3u);
+    env.task_pool_->waitForIdle();
+    const auto descriptors = env.transfer_engine_->batchDescriptors(4);
+    ASSERT_EQ(descriptors.size(), 3u);
+    EXPECT_EQ(descriptors.back().node, parent);
+    // A hit after submission retains the parent while its children settle on HOST.
+    parent->group_set_resources[0].candidate_meta.last_access_seq = env.evictor_->nextAccessSeq();
+    env.evictor_->onMatched(parent, 0);
+    complete(4, true);
+    EXPECT_EQ(parent->group_set_resources[0].getTopTier(), Tier::DEVICE);
+    EXPECT_EQ(env.evictor_->candidateCount(0, Tier::DEVICE), 1u);
+    EXPECT_EQ(env.evictor_->candidateCount(0, Tier::HOST), 2u);
+}
+
+class FullHostWatermarkOrderTest: public HostDiskWatermarkTest, public ::testing::WithParamInterface<bool> {};
+
+TEST_P(FullHostWatermarkOrderTest, FullParentCompetesAfterBothHostChildrenAreSelected) {
+    env_.evictor_->disk_cache_evict_max_pending_bytes_ = 192;
+    env_.evictor_->max_descriptors_per_batch_          = 3;
+    auto insert_leaf                                   = [&](const CacheKeysType& keys) {
+        std::vector<std::vector<GroupSetResource>> resources(keys.size(), std::vector<GroupSetResource>(2));
+        resources.back()[0].host_block = env_.groups_[0]->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+        ASSERT_FALSE(isNullBlockIdx(resources.back()[0].host_block));
+        auto inserted = env_.tree_->insertNode(keys, resources, false, false);
+        releaseLowerTierSeedRefs(env_.groups_, resources);
+        env_.evictor_->onInserted(inserted);
+    };
+    insert_leaf({1});
+    insert_leaf({1, 2});
+    insert_leaf({1, 3});
+    insert_leaf({4});
+    TreeNode* parent = env_.tree_->findNode({1}).front();
+    if (GetParam()) {
+        parent->group_set_resources[0].candidate_meta.last_access_seq = env_.evictor_->nextAccessSeq();
+        env_.evictor_->onMatched(parent, 0);
+    }
+    schedule();
+    const auto descriptors = env_.transfer_engine_->batchDescriptors(0);
+    ASSERT_EQ(descriptors.size(), 3u);
+    EXPECT_EQ(descriptors[0].node->cache_key, 2);
+    EXPECT_EQ(descriptors[1].node->cache_key, 3);
+    EXPECT_EQ(descriptors[2].node->cache_key, GetParam() ? 4 : 1);
+    complete(0);
+    EXPECT_EQ(env_.evictor_->candidateCount(0, Tier::DISK), GetParam() ? 3u : 2u);
+    EXPECT_EQ(env_.evictor_->candidateCount(0, Tier::HOST), 1u);
+    EXPECT_EQ(parent->group_set_resources[0].getTopTier(), GetParam() ? Tier::HOST : Tier::DISK);
+}
+
+INSTANTIATE_TEST_SUITE_P(ParentRecentlyAccessed, FullHostWatermarkOrderTest, ::testing::Bool());
+
 TEST_F(HostDiskWatermarkTest, PendingLeafCompletionMakesParentEligible) {
     env_.evictor_->disk_cache_evict_max_pending_bytes_ = 192;
     {
