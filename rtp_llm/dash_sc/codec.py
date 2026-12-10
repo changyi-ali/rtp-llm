@@ -1348,6 +1348,25 @@ def _parse_tpm_recheck_config(
     )
 
 
+def parse_estimated_usage_controls(
+    ds_attrs: dict[str, Any] | None,
+    invocation_metadata: Iterable[tuple[object, object]],
+) -> tuple[bool | None, bool]:
+    """Return the request's estimated-usage switch and the gateway capability."""
+    metadata = tuple(invocation_metadata)
+
+    def flag(name: str) -> bool | None:
+        value = _request_header_value(ds_attrs, metadata, name)
+        if value is None:
+            value = _lookup_ds_request_control(ds_attrs, name)
+        return _parse_optional_bool(value)
+
+    return (
+        flag(_ESTIMATED_USAGE_HEADER),
+        flag(_SUPPORT_FRONTEND_ESTIMATED_USAGE_HEADER) is True,
+    )
+
+
 def parse_request_controls(
     request: predict_v2_pb2.ModelInferRequest,
     ds_attrs: dict[str, Any] | None = None,
@@ -1381,22 +1400,9 @@ def parse_request_controls(
 
     ds_attrs = ds_attrs if ds_attrs is not None else parse_ds_header_attributes(request)
     tpm_recheck = _parse_tpm_recheck_config(ds_attrs, invocation_metadata)
-    raw_estimated_usage = _request_header_value(
-        ds_attrs, invocation_metadata, _ESTIMATED_USAGE_HEADER
+    enable_estimated_usage, support_frontend_estimated_usage = (
+        parse_estimated_usage_controls(ds_attrs, invocation_metadata)
     )
-    if raw_estimated_usage is None:
-        raw_estimated_usage = _lookup_ds_request_control(
-            ds_attrs, _ESTIMATED_USAGE_HEADER
-        )
-    enable_estimated_usage = _parse_optional_bool(raw_estimated_usage)
-    raw_support = _request_header_value(
-        ds_attrs, invocation_metadata, _SUPPORT_FRONTEND_ESTIMATED_USAGE_HEADER
-    )
-    if raw_support is None:
-        raw_support = _lookup_ds_request_control(
-            ds_attrs, _SUPPORT_FRONTEND_ESTIMATED_USAGE_HEADER
-        )
-    support_frontend_estimated_usage = _parse_optional_bool(raw_support) is True
     enable_thinking = _parse_optional_parameter_bool(request, "enable_thinking")
     if enable_thinking is None:
         enable_thinking = _parse_optional_bool(

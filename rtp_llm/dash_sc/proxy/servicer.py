@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+from typing import Iterable, Optional
 
 import grpc
 
@@ -24,6 +24,8 @@ from rtp_llm.dash_sc.codec import (
     DASH_ERROR_BAD_REQUEST,
     DASH_ERROR_CAPACITY,
     build_dash_error_response,
+    parse_ds_header_attributes,
+    parse_estimated_usage_controls,
     parse_max_new_tokens_for_proxy,
 )
 from rtp_llm.dash_sc.grpc_metrics import report_chunk, report_forwarder_rpc_done
@@ -71,6 +73,21 @@ def _is_stream_done(resp: predict_v2_pb2.ModelStreamInferResponse) -> bool:
         if out.name == "finished" and i < len(infer.raw_output_contents):
             return infer.raw_output_contents[i] == b"\x01"
     return False
+
+
+def _is_requested_estimated_usage(
+    resp: predict_v2_pb2.ModelStreamInferResponse,
+    request: predict_v2_pb2.ModelInferRequest,
+    metadata: Iterable[tuple[object, object]],
+) -> bool:
+    marker = resp.infer_response.parameters.get("estimated_usage")
+    if marker is None or not marker.bool_param:
+        return False
+    # Older backends can send this marker without a request opt-in.
+    enabled, supported = parse_estimated_usage_controls(
+        parse_ds_header_attributes(request), metadata
+    )
+    return enabled is True and supported
 
 
 def _invalid_max_new_tokens_message(request) -> str | None:
@@ -415,6 +432,7 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 validated_request_iter(),
                 context,
                 record,
+                first_request,
                 downstream_metadata,
             ):
                 self._record_and_report_chunk(record, resp)
@@ -465,6 +483,7 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         request_iterator,
         context,
         access_record: GrpcAccessRecord,
+        first_request: predict_v2_pb2.ModelInferRequest,
         downstream_metadata,
     ):
         access_record.mark_backend_call_start(addr)
@@ -524,7 +543,9 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         # ``finished=True`` and the actual downstream cancel is what lets the
         # backend (and access logs) record a clean stream end as a late
         # client-cancel race.
-        buffered = self._buffered_iter(downstream_iter, access_record)
+        buffered = self._buffered_iter(
+            downstream_iter, first_request, downstream_metadata, access_record
+        )
         try:
             try:
                 async for resp in buffered:
@@ -606,8 +627,10 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             pass
 
     @staticmethod
-    async def _buffered_iter(downstream_iter, access_record=None):
-        """Hold the first chunk until the second arrives, then yield both back-to-back.
+    async def _buffered_iter(
+        downstream_iter, first_request, metadata, access_record=None
+    ):
+        """Forward an opted-in estimated-usage frame, then buffer the first model response.
 
         Smooths PD-disaggregation TPOT perception: in PD mode the gap between
         token 1 (emitted by prefill) and token 2 (emitted by decode, after KV cache
@@ -618,8 +641,7 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         the stage labels it receives distinguish the three failure shapes at a
         glance on the access log line:
 
-        - ``waiting_first`` + exception -> backend produced zero frames (issue
-          is downstream / LBS, buffering is innocent);
+        - ``waiting_first`` + exception -> backend produced no model response yet;
         - ``waiting_second`` + exception -> backend produced token 1 and we
           blocked waiting for token 2; whether that token made it to the
           client follows:
@@ -643,13 +665,19 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     pass
 
         it = downstream_iter.__aiter__()
-        buffered = None
         _set_stage("waiting_first")
         try:
-            try:
+            buffered = await it.__anext__()
+            if _is_requested_estimated_usage(buffered, first_request, metadata):
+                yield buffered
                 buffered = await it.__anext__()
-            except StopAsyncIteration:
-                return
+                if _is_stream_done(buffered):
+                    _set_stage("flushed_first")
+                    yield buffered
+                    return
+        except StopAsyncIteration:
+            return
+        try:
             _set_stage("waiting_second")
             try:
                 second = await it.__anext__()

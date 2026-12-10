@@ -19,6 +19,11 @@ import grpc
 
 from rtp_llm.config.py_config_modules import DASH_SC_GRPC_SERVER_PORT_OFFSET
 from rtp_llm.dash_sc.access_record import GrpcAccessRecord
+from rtp_llm.dash_sc.codec import (
+    DASH_ERROR_TPM_THROTTLED,
+    StreamResponseBuilder,
+    build_dash_error_response,
+)
 from rtp_llm.dash_sc.proto import predict_v2_pb2, predict_v2_pb2_grpc
 from rtp_llm.dash_sc.proxy import __main__ as proxy_main
 from rtp_llm.dash_sc.proxy.service_route import BackendAddr, VipServerServiceDiscovery
@@ -110,16 +115,16 @@ class _AsyncIter:
 
     def __init__(self, items):
         self._items = list(items)
-        self._i = 0
+        self.items_read = 0
 
     def __aiter__(self):
         return self
 
     async def __anext__(self):
-        if self._i >= len(self._items):
+        if self.items_read >= len(self._items):
             raise StopAsyncIteration
-        x = self._items[self._i]
-        self._i += 1
+        x = self._items[self.items_read]
+        self.items_read += 1
         return x
 
 
@@ -477,39 +482,144 @@ class BufferFirstTokenTest(unittest.IsolatedAsyncioTestCase):
         resp.infer_response.id = tag
         return resp
 
-    async def test_buffer_happy_path_holds_first_until_second(self) -> None:
-        yielded_marker: list[str] = []
+    def _make_usage_response(self) -> predict_v2_pb2.ModelStreamInferResponse:
+        builder = StreamResponseBuilder(
+            dash_sc_request_id="test_id",
+            model_name="test_model",
+            request_log_tag="test",
+        )
+        return builder.build_fake_first_packet(prompt_token_num=2)
+
+    def _usage_context(self, enable, support):
+        context = MagicMock()
+        context.invocation_metadata.return_value = tuple(
+            (key, value)
+            for key, value in (
+                ("x-dashscope-inner-enableestimatedusage", enable),
+                ("x-dashscope-inner-support-frontend-estimatedusage", support),
+            )
+            if value is not None
+        )
+        return context
+
+    async def test_buffer_holds_prefill_until_decode_with_optional_usage(self) -> None:
+        # Count frames read from the backend when each frame reaches the client.
+        legacy_with_usage = (2, 2, 3, 4)
+        for enable, support, with_usage, reads in (
+            ("true", "true", True, (1, 3, 3, 4)),
+            ("true", "true", False, (2, 2, 3)),
+            ("false", "true", True, legacy_with_usage),
+            ("true", "false", True, legacy_with_usage),
+            (None, "true", True, legacy_with_usage),
+            ("true", None, True, legacy_with_usage),
+        ):
+            with self.subTest(enable=enable, support=support, with_usage=with_usage):
+                frames = [self._make_resp(tag) for tag in ("prefill", "decode", "next")]
+                if with_usage:
+                    frames.insert(0, self._make_usage_response())
+                downstream = _AsyncIter(frames)
+                self.mock_stub.ModelStreamInfer.return_value = downstream
+                responses = self.servicer.ModelStreamInfer(
+                    _request_gen(_make_request()), self._usage_context(enable, support)
+                )
+                observed = [(frame, downstream.items_read) async for frame in responses]
+                self.assertEqual(observed, list(zip(frames, reads)))
+
+    async def test_tpm_rejection_after_usage_stops_downstream_reads(self) -> None:
+        usage = self._make_usage_response()
+        rejection = build_dash_error_response(
+            "test_id",
+            "test_model",
+            error_spec=DASH_ERROR_TPM_THROTTLED,
+            status_message="TPM recheck rejected",
+        )
 
         async def downstream_gen():
-            yielded_marker.append("yielded_a")
-            yield self._make_resp("a")
-            yielded_marker.append("yielded_b")
-            yield self._make_resp("b")
-            yielded_marker.append("yielded_c")
-            yield self._make_resp("c")
+            yield usage
+            yield rejection
+            self.fail("proxy read past the terminal rejection")
 
         self.mock_stub.ModelStreamInfer.return_value = downstream_gen()
-
-        out = await _drain(
+        responses = await _drain(
             self.servicer.ModelStreamInfer(
-                _request_gen(_make_request("req1")), MagicMock()
+                _request_gen(_make_request()), self._usage_context("true", "true")
             )
         )
+        self.assertEqual(responses, [usage, rejection])
 
-        self.assertEqual([r.infer_response.id for r in out], ["a", "b", "c"])
-        self.assertEqual(yielded_marker, ["yielded_a", "yielded_b", "yielded_c"])
+    async def test_first_terminal_without_usage_preserves_error(self) -> None:
+        for marker in (None, False):
+            with self.subTest(marker=marker):
+                terminal = _make_finished_response()
+                if marker is not None:
+                    params = terminal.infer_response.parameters
+                    params["estimated_usage"].bool_param = marker
+                events = []
 
-    async def test_buffer_single_chunk_flushes_on_stream_end(self) -> None:
-        self.mock_stub.ModelStreamInfer.return_value = _AsyncIter(
-            [self._make_resp("only")]
-        )
+                async def downstream_gen():
+                    yield terminal
+                    events.append("downstream error")
+                    raise grpc.RpcError("downstream failed")
 
-        out = await _drain(
-            self.servicer.ModelStreamInfer(
-                _request_gen(_make_request("req1")), MagicMock()
-            )
-        )
-        self.assertEqual([r.infer_response.id for r in out], ["only"])
+                self.mock_stub.ModelStreamInfer.return_value = downstream_gen()
+                with self.assertRaisesRegex(grpc.RpcError, "downstream failed"):
+                    async for response in self.servicer.ModelStreamInfer(
+                        _request_gen(_make_request()), MagicMock()
+                    ):
+                        self.assertEqual(response, terminal)
+                        events.append("forwarded terminal")
+                self.assertEqual(events, ["downstream error", "forwarded terminal"])
+
+    async def test_one_output_token_with_optional_usage(self) -> None:
+        request = _make_request()
+        request.parameters["max_new_tokens"].int64_param = 1
+        for with_usage in (False, True):
+            for ending in ("finished_with_token", "separate_finished", "eof"):
+                with self.subTest(with_usage=with_usage, ending=ending):
+                    token = (
+                        _make_finished_response()
+                        if ending == "finished_with_token"
+                        else predict_v2_pb2.ModelStreamInferResponse()
+                    )
+                    infer = token.infer_response
+                    infer.id = request.id
+                    infer.outputs.add(
+                        name="generated_ids", datatype="INT32", shape=[1, 1]
+                    )
+                    infer.raw_output_contents.append(struct.pack("<i", 42))
+                    frames = [token]
+                    if with_usage:
+                        frames.insert(0, self._make_usage_response())
+                    if ending == "separate_finished":
+                        terminal = _make_finished_response()
+                        terminal.infer_response.id = request.id
+                        frames.append(terminal)
+                    expected = [f.SerializeToString(deterministic=True) for f in frames]
+
+                    backend_frames = frames.copy()
+                    if with_usage and ending == "finished_with_token":
+                        backend_frames.append(self._make_resp("past_finished"))
+                    downstream = _AsyncIter(backend_frames)
+                    self.mock_stub.ModelStreamInfer.return_value = downstream
+                    enable = "true" if with_usage else "false"
+                    responses = await _drain(
+                        self.servicer.ModelStreamInfer(
+                            _request_gen(request), self._usage_context(enable, "true")
+                        )
+                    )
+                    self.assertEqual(downstream.items_read, len(frames))
+                    self.assertEqual(
+                        [r.SerializeToString(deterministic=True) for r in responses],
+                        expected,
+                    )
+                    generated = []
+                    for response in responses:
+                        infer = response.infer_response
+                        for out, raw in zip(infer.outputs, infer.raw_output_contents):
+                            if out.name == "generated_ids":
+                                count = out.shape[-1]
+                                generated.extend(struct.unpack_from(f"<{count}i", raw))
+                    self.assertEqual(generated, [42])
 
     async def test_buffer_zero_chunk_returns_cleanly(self) -> None:
         self.mock_stub.ModelStreamInfer.return_value = _AsyncIter([])
