@@ -1763,23 +1763,25 @@ TEST(BlockTreeCacheMetricsTest, FailureMetricsPublishExpectedValues) {
     EXPECT_DOUBLE_EQ(snapshotQps(reuse_metrics->load_fail_qps_metric, tags), 1);
 }
 
-TEST(BlockTreeCacheMetricsTest, DecodeToPrefillBenefitHasNoDecodeSamplesAndKeepsLegacyCounts) {
+TEST(BlockTreeCacheMetricsTest, RemoteDecodeOriginReuseIsReportedOnlyForPrefill) {
     kmonitor::MetricsTags tags;
     auto reporter = std::make_shared<kmonitor::MetricsReporter>("", "", tags);
     auto* metrics = reporter->getMetricsGroup<RtpLLMCacheReuseMetrics>();
     ASSERT_NE(metrics, nullptr);
     RtpLLMCacheReuseMetricsCollector collector;
-    collector.report_reuse_metrics = true;
-    collector.stream_cache_decode_origin_reuse_length = 12;
+    collector.report_reuse_metrics                          = true;
+    collector.stream_cache_remote_reuse_length              = 12;
     collector.stream_cache_remote_decode_origin_reuse_length = 4;
     ASSERT_TRUE((reporter->report<RtpLLMCacheReuseMetrics, RtpLLMCacheReuseMetricsCollector>(&tags, &collector)));
-    EXPECT_EQ(metricSeriesCount(metrics->stream_cache_decode_origin_reuse_length_metric), 1u);
-    EXPECT_EQ(metricSeriesCount(metrics->stream_cache_decode_to_prefill_reuse_length_metric), 0u);
     EXPECT_EQ(metricSeriesCount(metrics->stream_cache_remote_decode_origin_reuse_length_metric), 0u);
+    EXPECT_DOUBLE_EQ(snapshotQps(metrics->stream_cache_remote_reuse_length_metric, tags), 12);
+
     collector.report_prefill_reuse_benefit = true;
     ASSERT_TRUE((reporter->report<RtpLLMCacheReuseMetrics, RtpLLMCacheReuseMetricsCollector>(&tags, &collector)));
-    EXPECT_DOUBLE_EQ(snapshotQps(metrics->stream_cache_decode_to_prefill_reuse_length_metric, tags), 12);
-    EXPECT_DOUBLE_EQ(snapshotQps(metrics->stream_cache_remote_decode_origin_reuse_length_metric, tags), 4);
+    EXPECT_DOUBLE_EQ(snapshotQps(metrics->stream_cache_remote_decode_origin_reuse_length_metric,
+                                 tags,
+                                 "rtp_llm_stream_cache_remote_decode_origin_reuse_length"),
+                     4);
 }
 
 TEST(BlockTreeCacheMetricsTest, CopyErrorMetricKeepsLegacyNameDirectionsAndDiagnosticCategories) {

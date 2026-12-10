@@ -179,12 +179,6 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
     return result;
 }
 
-void BlockTreeCache::markPrefillComplete(const CacheKeysType& cache_keys) {
-    if (cache_keys.empty()) return;
-    CacheLockGuard lock(mutex_, *metrics_reporter_, "prefill_complete");
-    tree_->markPrefillComplete(cache_keys);
-}
-
 void BlockTreeCache::insert(const CacheKeysType&                              cache_keys,
                             const std::vector<std::vector<GroupSetResource>>& resources,
                             Tier                                              target_tier) {
@@ -198,7 +192,7 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                               std::optional<int64_t>                            request_id,
                               size_t                                            remote_reuse_begin,
                               size_t                                            remote_reuse_end,
-                              const std::vector<CacheBlockOrigin>& block_origins) {
+                              std::optional<size_t>                             remote_prefill_blocks) {
     size_t                                 resident_prefix_length = 0;
     StorageWriteTask                       storage_write;
     std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
@@ -216,7 +210,7 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                                             request_id,
                                             remote_reuse_begin,
                                             remote_reuse_end,
-                                            block_origins);
+                                            remote_prefill_blocks);
     }
     if (storage_write) {
         storage_backend_->write(std::move(storage_write));

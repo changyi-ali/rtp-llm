@@ -486,7 +486,6 @@ CoordinatorCacheManager::prepareKVCache(const CacheKeysType&                 cac
     BlockTreeMatchResult match_result =
         block_tree_cache_->match(cache_keys, valid_prefix, enable_storage_backend, request_id);
     std::shared_ptr<LoadAsyncContext> load_context = std::move(match_result.async_context);
-    kv_resource.cacheResource(0).reused_block_origins = std::move(match_result.block_origins);
     prepared.matched_device_blocks                 = match_result.matched_device_blocks;
     prepared.total_logical_blocks =
         load_context ? load_context->localMatchedBlocks() : match_result.matched_device_blocks;
@@ -551,7 +550,6 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
     prepared.referenced_blocks.resize(kv_cache_groups_.size());
     std::shared_ptr<LoadAsyncContext> load_context;
 
-    kv_resource->cacheResource(0).reused_block_origins.clear();
     if (malloc_info.enable_cache_lookup) {
         CacheKeysType match_keys = cpCanonicalCacheKeys(cp_mapper, cache_keys);
         const size_t  max_keys   = static_cast<size_t>(config_.maxPrefixReuseTokens(seq_len))
@@ -716,9 +714,6 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
         }
     }
     for (int batch = 1; batch < kv_resource.batchSize(); ++batch) {
-        auto& fork = kv_resource.cacheResource(batch);
-        fork.reused_block_origins = kv_resource.cacheResource(0).reused_block_origins;
-        fork.setDeviceReuseBlockNum(prepared.matched_device_blocks);
         for (int group_id = 0; group_id < config_.groupNums(); ++group_id) {
             const auto& tag = config_.groupTags()[static_cast<size_t>(group_id)];
             kv_cache_groups_[static_cast<size_t>(group_id)]->reference(kv_resource.mutableBlockIds(batch, tag),
@@ -949,17 +944,6 @@ bool CoordinatorCacheManager::canStartDecodePublication(const BatchKVCacheResour
     return backend && backend->canStartDecodePublication(resource);
 }
 
-void CoordinatorCacheManager::completePrefill(const BatchKVCacheResource& resource, int64_t end) {
-    if (!block_tree_cache_ || end <= 0 || resource.batchSize() == 0) return;
-    const auto& mapper = cp_slot_mapper_;
-    const size_t stride = mapper ? mapper->reuseBlockTokens(config_) : seqSizePerBlock();
-    if (!stride) return;
-    const auto& full_keys = resource.cacheKeys(0);
-    auto keys = mapper && mapper->isSharded() ? cpCanonicalCacheKeys(mapper, full_keys) : full_keys;
-    keys.resize(std::min(keys.size(), static_cast<size_t>(end) / stride));
-    block_tree_cache_->markPrefillComplete(keys);
-}
-
 void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {
     resident_prefix_length  = 0;
     auto& kv_cache_resource = insert_info.batch_kv_cache_resource;
@@ -975,6 +959,17 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
     const int batch_size =
         config_.groupNums() == 1 ? std::min(1, kv_cache_resource->batchSize()) : kv_cache_resource->batchSize();
 
+    std::optional<size_t> remote_prefill_blocks;
+    const bool prefill_role = role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION;
+    // Ordinary remote writes come from P and fused workers. D publishes separately at completion.
+    if (const auto& end = kv_cache_resource->prefillComputedEnd();
+        end && prefill_role && block_tree_cache_->storageBackend()) {
+        const int block_tokens = cp_mapper ? cp_mapper->reuseBlockTokens(config_) : seqSizePerBlock();
+        if (block_tokens > 0) {
+            // A block crossing the validated Prefill boundary completes during Decode.
+            remote_prefill_blocks = static_cast<size_t>(*end) / block_tokens;
+        }
+    }
     for (int batch_id = 0; batch_id < batch_size; ++batch_id) {
         const auto& full_keys = kv_cache_resource->cacheKeys(batch_id);
         if (full_keys.empty()) {
@@ -1061,20 +1056,6 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
         }
         insert_keys.resize(publish_prefix);
         resources.resize(publish_prefix);
-        const auto& cached = kv_cache_resource->cacheResource(batch_id);
-        const size_t reused = std::min(cached.reuseBlockNum(), publish_prefix);
-        const size_t stride = cp_mapper ? cp_mapper->reuseBlockTokens(config_) : seqSizePerBlock();
-        std::vector<CacheBlockOrigin> origins(publish_prefix, CacheBlockOrigin::Unknown);
-        for (size_t i = 0; i < reused && i < cached.reused_block_origins.size(); ++i) {
-            origins[i] = cached.reused_block_origins[i];
-        }
-        for (size_t i = 0; i < publish_prefix; ++i) {
-            const auto phase = insert_info.from_decode_handoff ? kv_cache_resource->handoffBlockOrigin(i, stride) :
-                blockComputeOrigin(i, stride, insert_info.prefill_computed_end);
-            // Successful Prefill consumes reused D/unknown too; a D handoff's
-            // complete P prefix overrides D's earlier local load snapshot.
-            if (phase == CacheBlockOrigin::Prefill || i >= reused) origins[i] = phase;
-        }
         size_t remote_reuse_begin = 0;
         size_t remote_reuse_end   = 0;
         if (skip_remote_reused_write_) {
@@ -1086,7 +1067,7 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
         }
         resident_prefix_length += block_tree_cache_->insert(
             insert_keys, resources, insert_info.target_tier, insert_info.is_resident, insert_info.request_id,
-            remote_reuse_begin, remote_reuse_end, origins);
+            remote_reuse_begin, remote_reuse_end, remote_prefill_blocks);
     }
 }
 
@@ -1261,7 +1242,6 @@ bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batc
                 auto& fork = staged_resource.cacheResource(i);
                 fork.initGroups(config_.topologyPtr(), /*materialize_layer_views=*/false);
                 fork.setCacheKeys(old_resource.cacheKeys());
-                fork.reused_block_origins = old_resource.reused_block_origins;
                 fork.setDeviceReuseBlockNum(old_resource.deviceReuseBlockNum());
                 fork.setMemoryReuseBlockNum(old_resource.memoryReuseBlockNum());
                 fork.setDiskReuseBlockNum(old_resource.diskReuseBlockNum());
@@ -1435,7 +1415,6 @@ bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batc
             const auto& old_resource = old_resources[old_batch_idx];
             auto&       fork         = batch_kv_cache_resource->cacheResource(new_batch_idx);
             batch_kv_cache_resource->setBatchCacheKeys(new_batch_idx, old_resource.cacheKeys());
-            fork.reused_block_origins = old_resource.reused_block_origins;
             fork.setDeviceReuseBlockNum(old_resource.deviceReuseBlockNum());
             fork.setMemoryReuseBlockNum(old_resource.memoryReuseBlockNum());
             fork.setDiskReuseBlockNum(old_resource.diskReuseBlockNum());
@@ -1509,7 +1488,6 @@ void CoordinatorCacheManager::rollbackInitMalloc(BatchKVCacheResource&          
         }
         block_ids.resize(0);
     }
-    kv_resource.cacheResource(0).reused_block_origins.clear();
     kv_resource.cacheResource(0).setDeviceReuseBlockNum(0);
 }
 

@@ -34,7 +34,7 @@ public:
                                  std::optional<int64_t>                            request_id         = {},
                                  size_t                                            remote_reuse_begin = 0,
                                  size_t                                            remote_reuse_end   = 0,
-                                 const std::vector<CacheBlockOrigin>& block_origins = {});
+                                 std::optional<size_t>                             remote_prefill_blocks = {});
 
     // Append an already-resolved complete group, without inserting tree nodes
     // or importing tier/eviction metadata into a remote-only publication.
@@ -45,14 +45,13 @@ private:
     void           publishDeviceLocked(const CacheKeysType&                              cache_keys,
                                        const std::vector<std::vector<GroupSetResource>>& resources,
                                        bool                                              is_resident,
-                                       size_t&                                           resident_prefix_length,
-                                       const std::vector<CacheBlockOrigin>& block_origins);
+                                       size_t&                                           resident_prefix_length);
     StorageRequest makeStorageRequest(const CacheKeysType&                              cache_keys,
                                       const std::vector<std::vector<GroupSetResource>>& resources,
                                       const std::optional<int64_t>&                     request_id,
                                       size_t                                            remote_reuse_begin,
                                       size_t                                            remote_reuse_end,
-                                      const std::vector<CacheBlockOrigin>& block_origins) const;
+                                      std::optional<size_t>                             remote_prefill_blocks) const;
 
     BlockTree*                      tree_;
     BlockTreeEvictor&               evictor_;

@@ -233,7 +233,7 @@ TEST_F(GenerateStreamTest, testConstruct) {
     auto stream2 = builder.createDecoderStream({1, 2, 3, 4, 5}, {1, 2, 3});
 }
 
-TEST_F(GenerateStreamTest, ValidatedFirstOutputConsumesPrefillInNormalSpeculativeAndPrefillOnlyPaths) {
+TEST_F(GenerateStreamTest, ValidatedFirstOutputRecordsPrefillBoundaryInNormalSpeculativeAndPrefillOnlyPaths) {
     for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
         for (const std::string mode : {"normal", "speculative", "prefill_only"}) {
             SCOPED_TRACE(mode);
@@ -246,7 +246,7 @@ TEST_F(GenerateStreamTest, ValidatedFirstOutputConsumesPrefillInNormalSpeculativ
             config->max_new_tokens = mode == "prefill_only" ? 0 : 8;
             auto stream = builder.createContextStream({1, 2, 3, 4, 5}, config, context);
             stream->generate_status_->status.store(StreamState::RUNNING);
-            EXPECT_FALSE(stream->streamCacheResource().prefillHandoffOrigins());
+            EXPECT_FALSE(stream->kvCache().prefillComputedEnd());
             if (mode == "speculative") {
                 auto buffer = std::make_shared<SpeculativeExecutorStreamOutput>();
                 buffer->tokens = torch::zeros({1, 1}, torch::kInt32);
@@ -259,16 +259,11 @@ TEST_F(GenerateStreamTest, ValidatedFirstOutputConsumesPrefillInNormalSpeculativ
             }
             ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
             EXPECT_EQ(stream->kvCache().prefillComputedEnd(), 5);
-            const auto& handoff = stream->streamCacheResource().prefillHandoffOrigins();
-            ASSERT_TRUE(handoff);
-            EXPECT_EQ(handoff->reused_tokens, 4);
-            EXPECT_EQ(handoff->origins, std::string(2, static_cast<char>(CacheBlockOrigin::Prefill)));
-            EXPECT_EQ(stream->kvCache().handoffBlockOrigin(2, 2), CacheBlockOrigin::Decode);
         }
     }
 }
 
-TEST_F(GenerateStreamTest, FailedFirstOutputAndCancelledPrefillDoNotConsume) {
+TEST_F(GenerateStreamTest, FailedFirstOutputAndCancelledPrefillDoNotRecordBoundary) {
     for (const bool cancelled : {false, true}) {
         GenerateStreamBuilder builder;
         ResourceContext context;
@@ -282,7 +277,6 @@ TEST_F(GenerateStreamTest, FailedFirstOutputAndCancelledPrefillDoNotConsume) {
         updateOneToken(stream, cancelled ? 17 : 2000);
         EXPECT_TRUE(stream->hasError());
         EXPECT_FALSE(stream->kvCache().prefillComputedEnd());
-        EXPECT_FALSE(stream->streamCacheResource().prefillHandoffOrigins());
     }
 }
 

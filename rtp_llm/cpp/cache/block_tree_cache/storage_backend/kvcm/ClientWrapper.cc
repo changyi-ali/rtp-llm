@@ -367,15 +367,15 @@ ClientWrapper::getWriteLocation(const std::string&              unique_id,
                                 int64_t                         write_timeout_seconds,
                                 int32_t                         min_replica_count,
                                 const std::vector<CacheBlockOrigin>& block_origins,
-                                [[maybe_unused]] bool refresh_prefill_on_skip) {
+                                [[maybe_unused]] bool refresh_existing_prefill) {
     CHECK_INIT2(unique_id);
 #ifdef KVCM_HAS_CACHE_KEY_META
     if (!block_origins.empty()) {
         const auto metas = encodeCacheKeyMetas(block_origins, keys.size());
-#ifdef KVCM_HAS_START_WRITE_SKIPPED_KEY_META
+#if defined(KVCM_HAS_START_WRITE_EXISTING_KEY_META) || defined(KVCM_HAS_START_WRITE_SKIPPED_KEY_META)
         CALL_CLIENT2(StartWriteWithMeta, trace_id, keys, tokens, location_spec_group_names,
                      write_timeout_seconds, min_replica_count, metas, std::nullopt,
-                     refresh_prefill_on_skip && !metas.empty() ? kPrefillMeta : "");
+                     refresh_existing_prefill && !metas.empty() ? kPrefillMeta : "");
 #else
         CALL_CLIENT2(StartWriteWithMeta, trace_id, keys, tokens, location_spec_group_names,
                      write_timeout_seconds, min_replica_count, metas);
@@ -391,6 +391,18 @@ ClientWrapper::getWriteLocation(const std::string&              unique_id,
         return {false, {}};
     }
     return {true, std::move(result)};
+}
+
+bool ClientWrapper::updateCacheKeyMeta(const std::string& unique_id, const std::string& trace_id,
+                                      const std::vector<int64_t>& keys, const std::string& cache_key_meta) {
+#ifdef KVCM_HAS_CACHE_KEY_META_UPDATE
+    CHECK_INIT1(unique_id);
+    return checkError(client->UpdateCacheKeyMeta(trace_id, keys, cache_key_meta), client);
+#else
+    (void)unique_id; (void)trace_id; (void)keys; (void)cache_key_meta;
+    RTP_LLM_LOG_WARNING("KVCM client lacks KVCM_HAS_CACHE_KEY_META_UPDATE; Prefill metadata remains unchanged");
+    return false;
+#endif
 }
 
 bool ClientWrapper::removeCache(const std::string& unique_id, const std::string& trace_id,

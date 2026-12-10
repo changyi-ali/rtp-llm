@@ -30,57 +30,32 @@ pipeline.stop()
 
 ```
 
-## Reuse length by block origin
+## Remote Decode-to-Prefill reuse
 
-The tags record cache **phase state** at each cache location, shared across sessions
-in the same instance. `D` marks a complete block published by Decode. A successful
-Prefill marks all its complete local prefix blocks `P`, including reused `D` and
-unknown blocks. With 16 tokens per block and Prefill ending at token count 20, the
-first block becomes `P`. The partial second block becomes `D` if Decode completes it.
-Decode inherits the consumed `P` prefix even if it preloaded an older `D` copy
-before the handoff.
-Failure or cancellation before Prefill computation and token/processor validation
-complete does not consume blocks. A later output delivery or Decode failure does
-not roll back an already completed Prefill.
-Local live entries keep `P` when a late stale `D` copy is published; evicted keys
-leave no tombstones.
+`rtp_llm_stream_cache_remote_decode_origin_reuse_length` counts tokens in complete
+Decode-tagged blocks that a Prefill or PD-fusion request actually loaded from
+KVCM. The metric covers requests across the same KVCM instance. A local-only
+hit, an unsuccessful remote load, or a block with missing or ambiguous metadata
+contributes zero. Only Prefill and PD-fusion requests emit this metric.
 
-The metrics `rtp_llm_stream_cache_prefill_origin_reuse_length`,
-`rtp_llm_stream_cache_decode_origin_reuse_length`, and
-`rtp_llm_stream_cache_unknown_origin_reuse_length` count tokens in the prefix
-actually reused by a request, using a snapshot taken when the load is adopted,
-before Prefill consumes the blocks. Their sum gives its total reuse length.
-These existing metrics cover local and remote reuse. Historical entries,
-unsupported metadata, and ambiguous sources contribute to unknown.
+KVCM stores a one-byte phase tag per block location. A block wholly before the
+verified Prefill boundary gets `P`. A block completed by Decode gets `D`,
+including a block that crosses the boundary. For example, with four tokens per
+block and a ten-token prompt, a Decode write of three complete blocks carries
+`P, P, D`.
 
-Use `rtp_llm_stream_cache_decode_to_prefill_reuse_length` for the total
-instance-wide D-to-P benefit across local and remote tiers. It reports the
-snapshot's D-token count only for Prefill and PD fusion; Decode emits no sample.
-The older `...decode_origin_reuse_length` remains unchanged and also includes
-Decode-side reuse, so aggregating it across all roles would mix D-to-D reuse
-into the D-to-P benefit.
+After a successful Prefill, RTP submits a metadata-only `UpdateCacheKeyMeta`
+for the remote `D` keys it adopted. This also covers keys filtered out of normal
+KV writes. KVCM refreshes the live replicas in the request's instance. A Prefill
+write that adds a replica also refreshes existing replicas for keys marked `P`.
+The update uses the backend's bounded background queue. Once the update is
+visible, a subsequent remote read sees `P`; an in-flight reader retains its
+earlier snapshot. Expired or failed refreshes can leave a `D` tag visible.
 
-`rtp_llm_stream_cache_remote_decode_origin_reuse_length` isolates the D-to-P reuse
-benefit: tokens in `D` blocks actually adopted from the remote suffix on Prefill
-or PD fusion. A failed remote load, local-only fallback, or no remote reuse
-contributes zero. Decode does not emit this metric. It measures reuse across
-the entire shared instance, with no same-session restriction.
-
-Remote attribution requires a KVCM server that stores `cache_key_metas` and an
-RTP build linked against its matching client RPM (`KVCM_HAS_CACHE_KEY_META`).
-RTP writes the one-byte tags `P` and `D` alongside the existing cache keys.
-With a server and SDK that support `KVCM_HAS_START_WRITE_SKIPPED_KEY_META`,
-Prefill and PD fusion include the `P` refresh value in their ordinary
-`StartWrite`. When KVCM skips a submitted block carrying `P`, it updates its live
-replicas. Blocks that need a new replica carry their per-block tag on that
-replica. Decode publications only tag new replicas.
-
-RTP omits already adopted remote blocks from eligible writes before allocating
-source pins. These keys keep their remote tag and can count as remote Decode
-reuse again on a later request. An entirely omitted write makes no KVCM call.
-Local Prefill attribution and the P-D handoff still use the validated Prefill
-boundary. With an older metadata-capable SDK or server, the write only tags newly
-allocated replicas.
+Remote attribution uses an RTP build linked to a KVCM SDK with
+`KVCM_HAS_CACHE_KEY_META`. Metadata-only consumption and refresh during replica
+creation require the corresponding server and SDK support
+(`KVCM_HAS_CACHE_KEY_META_UPDATE` and `KVCM_HAS_START_WRITE_EXISTING_KEY_META`).
 
 ## Cache Tiers (L1 / L2 / L3)
 

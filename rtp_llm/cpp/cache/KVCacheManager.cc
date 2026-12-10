@@ -1306,8 +1306,13 @@ bool KVCacheManager::captureCompletedDecode(const BatchKVCacheResource& resource
     return coordinator_manager_ && coordinator_manager_->captureCompletedDecode(resource, computed_end, finished);
 }
 
-void KVCacheManager::completePrefill(const BatchKVCacheResource& resource, int64_t end) const {
-    if (coordinator_manager_) coordinator_manager_->completePrefill(resource, end);
+void KVCacheManager::consumeRemoteDecodeKeys(CacheKeysType keys, int64_t request_id) const {
+    if (keys.empty() || !block_tree_cache_) {
+        return;
+    }
+    if (const auto backend = block_tree_cache_->storageBackend()) {
+        backend->completePrefill(std::move(keys), request_id);
+    }
 }
 
 void KVCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {

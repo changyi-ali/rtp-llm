@@ -356,12 +356,12 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     request.keys = std::make_shared<const CacheKeysType>(mapper.canonicalCacheKeys(complete_keys));
     request.handles.resize(request.keys->size());
     request.decode_completion = true;
-    // A Decode publication can include blocks that Prefill itself reused.
+    // A block crossing the verified Prefill boundary was completed by Decode.
     if (const auto handoff = resource.prefillComputedEnd();
         handoff && *handoff >= 0 && static_cast<uint64_t>(*handoff) <= actual_computed_end) {
         request.block_origins.reserve(request.keys->size());
         for (size_t i = 0; i < request.keys->size(); ++i) {
-            request.block_origins.push_back(resource.handoffBlockOrigin(i, canonical_unit));
+            request.block_origins.push_back(blockComputeOrigin(i, canonical_unit, *handoff));
         }
     }
     auto peer_blocks = std::make_shared<DecodePeerBlocks>();

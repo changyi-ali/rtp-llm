@@ -9,29 +9,13 @@ TEST(CacheBlockOriginTest, AttributesCrossingBlockToDecode) {
     EXPECT_EQ(blockComputeOrigin(1, 4, -1), CacheBlockOrigin::Unknown);
 }
 
-TEST(CacheBlockOriginTest, CountsOnlyAdoptedBlocksAndPreservesUnknown) {
-    using Origin = CacheBlockOrigin;
-    const std::vector<Origin> origins{Origin::Prefill, Origin::Decode, Origin::Unknown, Origin::Decode};
-    const auto prefix = countBlockOrigins(origins, 4, 8);
-    EXPECT_EQ(prefix.prefill, 4);
-    EXPECT_EQ(prefix.decode, 4);
-    EXPECT_EQ(prefix.unknown, 0);
-    const auto all = countBlockOrigins(origins, 4, 20);
-    EXPECT_EQ(all.prefill, 4);
-    EXPECT_EQ(all.decode, 8);
-    EXPECT_EQ(all.unknown, 8);
-}
-TEST(CacheBlockOriginTest, SuccessfulPrefillConsumesDecodeIncludingDecodePreloadedPrefix) {
-    using Origin = CacheBlockOrigin;
-    CacheReuseOriginPrefix old{8, 4, std::string(2, static_cast<char>(Origin::Decode))};
-    CacheHandoffOrigins handoff{10, old, old};
-    EXPECT_EQ(handoff.origin(0, 4), Origin::Prefill);
-    EXPECT_EQ(handoff.origin(1, 4), Origin::Prefill);
-    EXPECT_EQ(handoff.origin(2, 4), Origin::Decode);
-    EXPECT_EQ(handoff.origin(0, 8), Origin::Prefill);
-    // Legacy handoffs without an origin snapshot still establish completion.
-    handoff.prefill.reset();
-    EXPECT_EQ(handoff.origin(0, 4), Origin::Prefill);
-    EXPECT_EQ(old.project(0, 4), Origin::Decode); // read snapshot is immutable
+TEST(CacheBlockOriginTest, SelectsOnlyRemoteDecodeKeysWithinTheMatchedPrefix) {
+    using O = CacheBlockOrigin;
+    const std::vector<int64_t> keys{10, 20, 30, 40, 50, 60};
+    const std::vector<O> suffix{O::Decode, O::Unknown, O::Prefill, O::Decode};
+    EXPECT_EQ(remoteDecodeCacheKeys(keys, 1, 5, suffix), (std::vector<int64_t>{20, 50}));
+    EXPECT_EQ(remoteDecodeCacheKeys(keys, 1, 4, suffix), (std::vector<int64_t>{20}));
+    EXPECT_TRUE(remoteDecodeCacheKeys(keys, 1, 1, suffix).empty());
+    EXPECT_TRUE(remoteDecodeCacheKeys(keys, 1, 5, {}).empty());
 }
 }  // namespace rtp_llm

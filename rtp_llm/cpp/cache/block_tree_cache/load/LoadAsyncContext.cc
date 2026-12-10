@@ -234,9 +234,8 @@ void LoadAsyncContext::onBackendMatch(size_t                                   m
     }
     backend_matched_blocks_ = matched_blocks_num;
     if (match_meta) {
-        const size_t remote_count = matched_blocks_num - local_matched_blocks_;
-        const size_t available = std::min(remote_count, match_meta->block_origins.size());
-        remote_block_origins_.assign(match_meta->block_origins.begin(), match_meta->block_origins.begin() + available);
+        remote_decode_keys_ = remoteDecodeCacheKeys(
+            *storage_request_.keys, local_matched_blocks_, matched_blocks_num, match_meta->block_origins);
     }
     if (matched_blocks_num < storage_request_.handles.size()) {
         storage_request_.keys = std::make_shared<CacheKeysType>(storage_request_.keys->begin(),

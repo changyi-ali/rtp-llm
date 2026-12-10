@@ -42,7 +42,9 @@ absl::StatusOr<std::unordered_map<std::string, SystemPromptParams>> SystemPrompt
                                             stream->completeTokenIdsPtr(),
                                             /*is_resident=*/true,
                                             /*target_tier=*/rtp_llm::Tier::DEVICE};
-            insert_info.prefill_computed_end = stream->inputLength();
+            if (!stream->hasError()) {
+                kv_cache.recordPrefillComputedEnd(stream->inputLength());
+            }
             size_t              resident_prefix_length = 0;
             cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             size_t                              expected_prefix_length = kv_cache.cacheKeys(0).size();

@@ -61,16 +61,13 @@ public:
     ~BlockTree();
 
     std::vector<TreeNode*> findNode(const CacheKeysType& cache_keys) const;
-    // Caller holds the tree lock. Missing keys are not retained or created.
-    void markPrefillComplete(const CacheKeysType& cache_keys);
 
     bool isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const;
 
     BlockTreeInsertResult insertNode(const CacheKeysType&                              cache_keys,
                                      const std::vector<std::vector<GroupSetResource>>& resources,
                                      bool                                              collect_path,
-                                     bool                                              is_resident,
-                                     const std::vector<CacheBlockOrigin>& block_origins = {});
+                                     bool                                              is_resident);
 
     void      referenceNodeForNonOwnerTransfer(TreeNode* node);
     bool      isRemovable(TreeNode* node) const;
@@ -120,8 +117,7 @@ private:
     BlockTreeInsertResult insertNodeImpl(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              collect_path,
-                                         bool                                              is_resident,
-                                         const std::vector<CacheBlockOrigin>&     block_origins);
+                                         bool                                              is_resident);
 
     bool      canReleaseNode(TreeNode* node) const;
     void      removeNode(TreeNode* node);

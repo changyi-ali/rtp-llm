@@ -135,8 +135,6 @@ public:
 
     void holdKVCacheForPDSep();
     void releaseKVCacheForPDSep();
-    CacheReuseOriginPrefix adoptedOriginPrefix() const;
-    const auto& prefillHandoffOrigins() const { return prefill_handoff_origins_; }
 
     std::string debugString() const {
         std::stringstream debug_string;
@@ -160,7 +158,7 @@ private:
     void         publishReuseLengths(int total_length, int host_length, int disk_length, int backend_length);
     absl::Status finalizeAllocatorLoad();
     bool         deferAllocatorLoadRelease();
-    void         publishAllocatorReuse(const LoadAsyncContext& context, bool local_only);
+    void         publishAllocatorReuse(LoadAsyncContext& context, bool local_only);
 
     GenerateStream*                stream_;
     BatchKVCacheResourcePtr        batch_kv_cache_resource_;
@@ -182,7 +180,7 @@ private:
 
     // Physical block pins held for PD separation.
     std::shared_ptr<KVCacheResource> pd_kvcache_ref_;
-    std::optional<CacheReuseOriginPrefix> prefill_handoff_origins_;
+    CacheKeysType adopted_remote_decode_keys_;
     bool prefill_completed_{false};
 };
 

@@ -127,27 +127,23 @@ void StreamCacheResource::publishCompletedDecode(size_t computed_end) {
 }
 
 void StreamCacheResource::completePrefill() {
-    if (prefill_completed_ || fake_inited_ || stream_->isFakeStream() || stream_->hasErrorWithoutLock() || !pdLoadReady()
-        || (resource_context_.role_type != RoleType::PREFILL && resource_context_.role_type != RoleType::PDFUSION)
-        || !resource_context_.cache_manager || batch_kv_cache_resource_->batchSize() == 0) return;
-    const int64_t end = stream_->inputLength();
-    if (!batch_kv_cache_resource_->recordPrefillComputedEnd(end)) return;
-    prefill_completed_ = true;
-    const auto stride = reuseBlockTokens();
-    if (stride > 0) {
-        // Keep adopted origins and reuse metrics as the read-time snapshot.
-        // The wire represents the state after this successful Prefill instead.
-        const auto complete = end / stride;
-        prefill_handoff_origins_ = CacheReuseOriginPrefix{
-            complete * stride, stride, std::string(complete, static_cast<char>(CacheBlockOrigin::Prefill))};
+    if (prefill_completed_ || fake_inited_ || stream_->isFakeStream() || stream_->hasErrorWithoutLock() ||
+        !pdLoadReady() || !resource_context_.cache_manager || batch_kv_cache_resource_->batchSize() == 0 ||
+        (resource_context_.role_type != RoleType::PREFILL && resource_context_.role_type != RoleType::PDFUSION)) {
+        return;
     }
-    if (reuseCache()) {
-        try {
-            resource_context_.cache_manager->completePrefill(*batch_kv_cache_resource_, end);
-        } catch (const std::exception& error) {
-            RTP_LLM_LOG_WARNING("Prefill cache phase notification failed request=%ld: %s",
-                                stream_->streamId(), error.what());
-        }
+    if (!batch_kv_cache_resource_->recordPrefillComputedEnd(stream_->inputLength())) {
+        return;
+    }
+    prefill_completed_ = true;
+    if (adopted_remote_decode_keys_.empty()) {
+        return;
+    }
+    try {
+        resource_context_.cache_manager->consumeRemoteDecodeKeys(std::move(adopted_remote_decode_keys_),
+                                                                 stream_->streamId());
+    } catch (const std::exception& error) {
+        RTP_LLM_LOG_WARNING("Prefill metadata update failed request=%ld: %s", stream_->streamId(), error.what());
     }
 }
 
@@ -185,12 +181,6 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
             if (target_tier != Tier::NONE) {
                 InsertInfo insert_info{
                     batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
-                if (resource_context_.role_type == RoleType::DECODE) {
-                    insert_info.from_decode_handoff = true;
-                } else if (resource_context_.role_type == RoleType::PREFILL ||
-                           resource_context_.role_type == RoleType::PDFUSION) {
-                    insert_info.prefill_computed_end = stream_->inputLength();
-                }
                 size_t resident_prefix_length = 0;
                 resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             }
@@ -240,12 +230,10 @@ int StreamCacheResource::estimatePeakNeedBlocks(
 }
 
 void StreamCacheResource::publishReuseLengths(int total, int host, int disk, int backend) {
-    const auto counts = batch_kv_cache_resource_->batchSize() > 0
-                            ? countBlockOrigins(batch_kv_cache_resource_->cacheResource(0).reused_block_origins,
-                                                reuseBlockTokens(), total)
-                            : BlockOriginTokenCounts{0, 0, total};
-    cache_reuse_metrics_.stream_cache_prefill_origin_reuse_length = counts.prefill;
-    cache_reuse_metrics_.stream_cache_decode_origin_reuse_length = counts.decode;
+    if (!prefill_completed_ && backend == 0) {
+        adopted_remote_decode_keys_.clear();
+        cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length = 0;
+    }
     stream_->setReuseLength(total);
     stream_->setMtpTokenIndex(total);
     stream_->setInitialReuseLength(total);
@@ -314,16 +302,7 @@ absl::Status StreamCacheResource::initKVBlock() {
 }
 
 void StreamCacheResource::clearCacheReuseState() {
-    cache_reuse_metrics_.stream_cache_prefill_origin_reuse_length = 0;
-    cache_reuse_metrics_.stream_cache_decode_origin_reuse_length = 0;
-    cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length = 0;
-    stream_->setReuseLength(0);
-    stream_->setMtpTokenIndex(0);
-    stream_->setInitialReuseLength(0);
-    stream_->setHostReuseLength(0);
-    stream_->setDiskReuseLength(0);
-    stream_->setLocalReuseLength(0);
-    stream_->setRemoteReuseLength(0);
+    publishReuseLengths(0, 0, 0, 0);
 }
 
 void StreamCacheResource::recordCacheReuseMallocResult(const MallocResult& result) {
@@ -361,7 +340,7 @@ void StreamCacheResource::recordCacheReuseMallocResult(const MallocResult& resul
     }
 }
 
-void StreamCacheResource::publishAllocatorReuse(const LoadAsyncContext& context, bool local_only) {
+void StreamCacheResource::publishAllocatorReuse(LoadAsyncContext& context, bool local_only) {
     const size_t local = local_only ? context.deviceReadyBlocks() : context.localMatchedBlocks();
     const size_t total = local_only ? local : context.matchedBlocks();
     const size_t host  = context.matchedBlocks(Tier::HOST, local);
@@ -378,24 +357,15 @@ void StreamCacheResource::publishAllocatorReuse(const LoadAsyncContext& context,
                             total,
                             tokens);
     const size_t backend = total - local;
-    // Metadata is aligned to the actually adopted remote suffix. Failed loads
-    // and local-only fallback contribute zero, regardless of match results.
-    cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length =
-        resource_context_.role_type == RoleType::DECODE ? 0 :
-        countBlockOrigins(context.remoteBlockOrigins(), tokens, backend * tokens).decode;
-    auto& adopted = batch_kv_cache_resource_->cacheResource(0).reused_block_origins;
-    adopted.resize(local, CacheBlockOrigin::Unknown);
-    if (backend > 0) {
-        const auto& remote = context.remoteBlockOrigins();
-        adopted.insert(adopted.end(), remote.begin(), remote.begin() + std::min(backend, remote.size()));
-        adopted.resize(total, CacheBlockOrigin::Unknown);
+    if (!prefill_completed_ && backend > 0 &&
+        (resource_context_.role_type == RoleType::PREFILL || resource_context_.role_type == RoleType::PDFUSION)) {
+        adopted_remote_decode_keys_ = context.takeRemoteDecodeKeys();
+        cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length =
+            static_cast<int64_t>(adopted_remote_decode_keys_.size()) * tokens;
     }
     // Initial allocation shares the matched prefix across all batches.
     for (int batch = 0; batch < batch_kv_cache_resource_->batchSize(); ++batch) {
         auto& resource = batch_kv_cache_resource_->cacheResource(batch);
-        if (batch != 0) {
-            resource.reused_block_origins = adopted;
-        }
         resource.setDeviceReuseBlockNum(local - host - disk);
         resource.setMemoryReuseBlockNum(host);
         resource.setDiskReuseBlockNum(disk);
@@ -505,10 +475,6 @@ void StreamCacheResource::reportCacheReuseMetrics() {
         return;
     }
     cache_reuse_metrics_.kv_cache_reuse_length            = stream_->initialReuseLength();
-    const auto known_origin = cache_reuse_metrics_.stream_cache_prefill_origin_reuse_length
-                            + cache_reuse_metrics_.stream_cache_decode_origin_reuse_length;
-    cache_reuse_metrics_.stream_cache_unknown_origin_reuse_length =
-        std::max<int64_t>(0, cache_reuse_metrics_.kv_cache_reuse_length - known_origin);
     cache_reuse_metrics_.stream_cache_device_reuse_length = stream_->deviceReuseLength();
     cache_reuse_metrics_.stream_cache_memory_reuse_length = stream_->hostReuseLength();
     cache_reuse_metrics_.stream_cache_disk_reuse_length   = stream_->diskReuseLength();
@@ -740,22 +706,7 @@ void StreamCacheResource::swapLinearBlocks(int32_t batch_id, size_t rhs, size_t 
     }
 }
 
-CacheReuseOriginPrefix StreamCacheResource::adoptedOriginPrefix() const {
-    CacheReuseOriginPrefix prefix;
-    prefix.reused_tokens = std::max(stream_->initialReuseLength(), 0);
-    if (!resource_context_.cache_manager || prefix.reused_tokens == 0) return prefix;
-    prefix.block_tokens = reuseBlockTokens();
-    if (prefix.block_tokens <= 0 || batch_kv_cache_resource_->batchSize() == 0) return prefix;
-    const auto& origins = batch_kv_cache_resource_->cacheResource(0).reused_block_origins;
-    size_t count = std::min(origins.size(), static_cast<size_t>(prefix.reused_tokens / prefix.block_tokens));
-    prefix.origins.reserve(count);
-    for (size_t i = 0; i < count; ++i) prefix.origins.push_back(static_cast<char>(origins[i]));
-    return prefix;
-}
-
 void StreamCacheResource::holdKVCacheForPDSep() {
-    // Successful completion produced the outbound state. Do not resurrect the
-    // earlier read-time D snapshot when taking the connector reference.
     auto&       resource   = batch_kv_cache_resource_->cacheResource(0);
     const auto& cache_keys = resource.cacheKeys();
     auto        ref = resource_context_.cache_manager->incrKVCacheRef(resource, cache_keys, /*is_connector=*/true);

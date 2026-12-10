@@ -187,7 +187,6 @@ cc_library(
         ":transfer_buffer_safety",
         ":transfer_task_registry",
         ":block_tree_cache_layout",
-        "//rtp_llm/cpp/cache:cache_block_origin",
         "@havenask//aios/autil:common_macros",
         "//rtp_llm/cpp/cache/events:kv_cache_event",
         ":block_tree_task_pool",

@@ -557,73 +557,6 @@ TEST(BlockTreeTest, InsertFillsOnlyCompleteEmptyIdleGroupsOnExistingNode) {
     EXPECT_EQ(node->group_set_resources[1].device_blocks, (BlockIndicesType{30}));
 }
 
-TEST(BlockTreeTest, PartialReplacementPreservesProducersOfRetainedGroups) {
-    using Origin = CacheBlockOrigin;
-    BlockTree tree(makeGroupSets(2));
-    auto first = make2DResources(2, 1, 10);
-    first[0][1].device_blocks.clear();
-    auto node = tree.insertNode({100}, first, true, false, {Origin::Prefill}).path.at(0);
-    EXPECT_EQ(node->blockOrigin(), Origin::Prefill);
-
-    tree.insertNode({100}, make2DResources(2, 1, 20), false, false, {Origin::Decode});
-    EXPECT_EQ(node->group_set_resources[0].origin, Origin::Prefill);
-    EXPECT_EQ(node->group_set_resources[1].origin, Origin::Decode);
-    EXPECT_EQ(node->blockOrigin(), Origin::Unknown);
-}
-
-TEST(BlockTreeTest, CompletedPrefillRefreshesRetainedSharedResources) {
-    using Origin = CacheBlockOrigin;
-    BlockTree tree(makeGroupSets(2));
-    auto node = tree.insertNode({100}, make2DResources(2, 1, 10), true, false, {Origin::Decode}).path.at(0);
-    tree.insertNode({100}, make2DResources(2, 1, 20), false, false, {Origin::Prefill});
-    EXPECT_EQ(node->group_set_resources[0].device_blocks, (BlockIndicesType{10}));
-    EXPECT_EQ(node->blockOrigin(), Origin::Prefill);
-    // A late publication still carries its pre-consumption read snapshot.
-    tree.insertNode({100}, make2DResources(2, 1, 30), false, false, {Origin::Decode});
-    EXPECT_EQ(node->blockOrigin(), Origin::Prefill);
-}
-
-TEST(BlockTreeTest, LateDecodePayloadCannotUndoConsumedHostResource) {
-    using Origin = CacheBlockOrigin;
-    BlockTree tree(makeLowerTierFullGroupSets(1));
-    auto node = insertLowerTierPrefix(tree, {100}, Tier::HOST).path.at(0);
-    tree.markPrefillComplete({100});
-    tree.insertNode({100}, make2DResources(1, 1, 20), false, false, {Origin::Decode});
-    EXPECT_EQ(node->group_set_resources[0].device_blocks, (BlockIndicesType{20}));
-    EXPECT_EQ(node->blockOrigin(), Origin::Prefill);
-}
-
-TEST(BlockTreeTest, FullyEvictedGroupDoesNotRetainPrefillTombstoneOnRefill) {
-    using Origin = CacheBlockOrigin;
-    BlockTree tree(makeFullSwaGroupSets());
-    auto path = tree.insertNode({100, 200}, make2DResources(2, 2, 10), true, false,
-                                {Origin::Prefill, Origin::Prefill}).path;
-    auto* node = path.front();
-    auto& resource = node->group_set_resources[1];
-    tree.groupSets()[1]->unreferenceBlocks({1, Tier::DEVICE, {{node, resource.device_blocks}}}, BlockTreeRefType::CACHE);
-    resource.evictFromTier(Tier::DEVICE);
-    ASSERT_EQ(resource.getTopTier(), Tier::NONE);
-    ASSERT_EQ(resource.origin, Origin::Prefill);
-    ASSERT_FALSE(node->children.empty()); // A non-FULL skeleton can survive eviction.
-    tree.insertNode({100}, make2DResources(2, 1, 30), false, false, {Origin::Decode});
-    EXPECT_EQ(resource.origin, Origin::Decode);
-    EXPECT_EQ(resource.device_blocks, (BlockIndicesType{30}));
-    EXPECT_EQ(node->group_set_resources[0].origin, Origin::Prefill); // still-live FULL remains consumed
-}
-
-TEST(BlockTreeTest, PrefillMetadataRefreshTouchesOnlyExistingCompletePrefix) {
-    using Origin = CacheBlockOrigin;
-    BlockTree tree(makeGroupSets(2));
-    auto path = tree.insertNode({100, 200, 300}, make2DResources(2, 3, 10), true, false,
-                                {Origin::Decode, Origin::Unknown, Origin::Decode}).path;
-    tree.markPrefillComplete({100, 200});
-    EXPECT_EQ(path[0]->blockOrigin(), Origin::Prefill);
-    EXPECT_EQ(path[1]->blockOrigin(), Origin::Prefill);
-    EXPECT_EQ(path[2]->blockOrigin(), Origin::Decode);
-    tree.markPrefillComplete({900});
-    EXPECT_TRUE(tree.findNode({900}).empty());
-}
-
 TEST(BlockTreeTest, InsertAggregatesAdoptedGroupSetsPerNode) {
     BlockTree                                  tree(makeGroupSets(2));
     std::vector<std::vector<GroupSetResource>> original(1, std::vector<GroupSetResource>(2));
@@ -656,11 +589,7 @@ TEST(BlockTreeTest, InsertReplacesIdleLowerTierFullResourcesAndKeepsSuffix) {
         ASSERT_TRUE(pool->canReclaimCacheBlock(first_block));
         ASSERT_TRUE(pool->canReclaimCacheBlock(second_block));
 
-        using Origin = CacheBlockOrigin;
-        const auto result = tree.insertNode({100, 200, 300}, make2DResources(1, 3, 20), true, false,
-                                            {Origin::Prefill, Origin::Decode, Origin::Prefill});
-        EXPECT_EQ(original.path[0]->blockOrigin(), Origin::Prefill);
-        EXPECT_EQ(original.path[1]->blockOrigin(), Origin::Decode);
+        const auto result = tree.insertNode({100, 200, 300}, make2DResources(1, 3, 20), true, false);
 
         EXPECT_FALSE(result.hard_stop);
         ASSERT_EQ(result.path.size(), 3u);

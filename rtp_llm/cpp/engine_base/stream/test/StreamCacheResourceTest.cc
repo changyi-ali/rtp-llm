@@ -232,6 +232,9 @@ public:
         return written_key_values_;
     }
 
+    std::vector<CacheBlockOrigin> match_origins;
+    CacheKeysType refreshed_keys;
+
     size_t matchCalls() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return match_calls_;
@@ -246,7 +249,20 @@ protected:
         ++match_calls_;
         cv_.notify_all();
         cv_.wait(lock, [&] { return release_matches_; });
-        return {request.handles.size(), nullptr};
+        if (match_origins.empty()) {
+            return {request.handles.size(), nullptr};
+        }
+        auto meta = std::make_shared<StorageBackendMatchMeta>();
+        meta->block_origins = match_origins;
+        return {request.handles.size(), std::move(meta)};
+    }
+
+    bool supportsPrefillCompletion() const noexcept override { return true; }
+    bool completePrefillImpl(const CacheKeysType& keys, std::optional<int64_t>,
+                             StorageBackendExecutor::Clock::time_point) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        refreshed_keys.insert(refreshed_keys.end(), keys.begin(), keys.end());
+        return true;
     }
 
     void readImpl(const StorageRequest&, const std::shared_ptr<StorageBackendMatchMeta>&) override {
@@ -1656,79 +1672,47 @@ TEST_F(StreamCacheResourceTest, CacheReuseMetricsReportWithoutCacheManager) {
     EXPECT_EQ(metrics.stream_cache_memory_reuse_length, 4);
     EXPECT_EQ(metrics.stream_cache_disk_reuse_length, 6);
     EXPECT_EQ(metrics.stream_cache_remote_reuse_length, 8);
-    EXPECT_EQ(metrics.stream_cache_unknown_origin_reuse_length, 20);
+    EXPECT_EQ(metrics.stream_cache_remote_decode_origin_reuse_length, 0);
 }
 
-TEST_F(StreamCacheResourceTest, PublishesOriginsOnlyForAdoptedLocalAndRemoteBlocks) {
-    prepareResource(/*reuse_cache=*/true, RoleType::PREFILL);
-    auto& resource = stream_->streamCacheResource();
-    auto context = makeAllocatorLoadContext(1, {Tier::DEVICE});
-    context->setLocalMatchLengths(1, 1);
-    context->matched_blocks_ = 3;
-    using Origin = CacheBlockOrigin;
-    context->remote_block_origins_ = {Origin::Decode, Origin::Unknown};
-    resource.batch_kv_cache_resource_->cacheResource(0).reused_block_origins = {Origin::Prefill};
-
-    const auto stride = resource.reuseBlockTokens();
-    resource.publishAllocatorReuse(*context, false);
-    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_prefill_origin_reuse_length, stride);
-    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_decode_origin_reuse_length, stride);
-    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length, stride);
-    EXPECT_EQ(stream_->initialReuseLength(), 3 * stride);
-
-    resource.publishAllocatorReuse(*context, true);
-    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_prefill_origin_reuse_length, stride);
-    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_decode_origin_reuse_length, 0);
-    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length, 0);
-    EXPECT_EQ(stream_->initialReuseLength(), stride);
-}
-
-TEST_F(StreamCacheResourceTest, SuccessfulPrefillPreservesReadSnapshotAndExportsConsumedPrefix) {
+TEST_F(StreamCacheResourceTest, SuccessfulPrefillRefreshesOnlyAdoptedRemoteDecodeBlocksOnce) {
     for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
-        prepareResource(/*reuse_cache=*/true, role);
+        auto backend = prepareStorageBackendResource(false, false, role);
+        backend->match_origins = {CacheBlockOrigin::Prefill, CacheBlockOrigin::Decode};
         auto& resource = stream_->streamCacheResource();
-        auto& cached = resource.batch_kv_cache_resource_->cacheResource(0);
-        cached.reused_block_origins = {CacheBlockOrigin::Decode, CacheBlockOrigin::Unknown};
-        stream_->setInitialReuseLength(4);
-        resource.publishReuseLengths(4, 0, 0, 0);
-        const auto before = resource.adoptedOriginPrefix();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+        const auto keys = resource.kvCache().cacheKeys(0);
+        ASSERT_GE(keys.size(), 2u);
+        EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length, 2);
         resource.completePrefill();
-        ASSERT_TRUE(resource.prefillHandoffOrigins());
-        EXPECT_EQ(resource.prefillHandoffOrigins()->origins,
-                  std::string(3, static_cast<char>(CacheBlockOrigin::Prefill)));
-        EXPECT_EQ(resource.adoptedOriginPrefix().origins, before.origins);
-        EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_decode_origin_reuse_length, 2);
-        EXPECT_EQ(resource.kvCache().prefillComputedEnd(), 6);
-        stream_->setMetricsReporter(std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{}));
-        resource.reportCacheReuseMetrics();
-        EXPECT_TRUE(resource.cache_reuse_metrics_.report_prefill_reuse_benefit);
-        resource.completePrefill(); // idempotent
-        EXPECT_EQ(resource.adoptedOriginPrefix().origins, before.origins);
+        resource.completePrefill();
+        backend->shutdown();
+        EXPECT_EQ(backend->refreshed_keys, (CacheKeysType{keys[1]}));
+        EXPECT_EQ(backend->writeCalls(), 0u);
+        EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length, 2);
     }
 }
 
-TEST_F(StreamCacheResourceTest, FailedOrCancelledPrefillDoesNotConsumeAndDecodeDoesNotReportBenefit) {
-    for (const auto error : {ErrorCode::CANCELLED, ErrorCode::EXECUTION_EXCEPTION}) {
-        prepareResource(/*reuse_cache=*/true, RoleType::PREFILL);
-        stream_->reportError(error, "injected failure");
+TEST_F(StreamCacheResourceTest, FailedLoadAndCancelledPrefillDoNotRefreshMatchedKeys) {
+    for (const bool cancel_after_read : {false, true}) {
+        auto backend = prepareStorageBackendResource(false, false, RoleType::PREFILL);
+        backend->match_origins = {CacheBlockOrigin::Decode, CacheBlockOrigin::Decode};
+        if (!cancel_after_read) {
+            backend->failNextRead();
+        }
         auto& resource = stream_->streamCacheResource();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+        if (cancel_after_read) {
+            stream_->reportError(ErrorCode::CANCELLED, "cancelled after remote adoption");
+        }
         resource.completePrefill();
-        EXPECT_FALSE(resource.prefillHandoffOrigins());
-        EXPECT_FALSE(resource.kvCache().prefillComputedEnd());
+        backend->shutdown();
+        EXPECT_TRUE(backend->refreshed_keys.empty());
+        EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length,
+                  cancel_after_read ? 4 : 0);
     }
-    prepareResource(/*reuse_cache=*/true, RoleType::DECODE);
-    auto& resource = stream_->streamCacheResource();
-    resource.completePrefill();
-    EXPECT_FALSE(resource.prefillHandoffOrigins());
-    auto context = makeAllocatorLoadContext(1, {Tier::DEVICE});
-    context->setLocalMatchLengths(1, 1);
-    context->matched_blocks_ = 2;
-    context->remote_block_origins_ = {CacheBlockOrigin::Decode};
-    resource.publishAllocatorReuse(*context, false);
-    EXPECT_EQ(resource.cache_reuse_metrics_.stream_cache_remote_decode_origin_reuse_length, 0);
-    stream_->setMetricsReporter(std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{}));
-    resource.reportCacheReuseMetrics();
-    EXPECT_FALSE(resource.cache_reuse_metrics_.report_prefill_reuse_benefit);
 }
 
 TEST_F(StreamCacheResourceTest, AllocatorReuseRejectsInvalidCountsBeforePublishing) {

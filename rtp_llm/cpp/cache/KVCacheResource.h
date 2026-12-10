@@ -9,7 +9,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "rtp_llm/cpp/cache/CacheBlockOrigin.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
@@ -172,9 +171,6 @@ public:
         }
         return local;
     }
-
-    // Candidate local prefix, then the adopted prefix after load settlement.
-    std::vector<CacheBlockOrigin> reused_block_origins;
 
     size_t reuseBlockNum() const;
 

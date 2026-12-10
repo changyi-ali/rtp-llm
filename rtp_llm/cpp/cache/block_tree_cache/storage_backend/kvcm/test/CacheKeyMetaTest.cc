@@ -19,15 +19,14 @@ TEST(CacheKeyMetaTest, DecodeRepublishKeepsConsumedPrefillPrefixAndOwnsTheTailIt
     using O = CacheBlockOrigin;
     // Prefill consumes the earlier Decode prefix through token count ten.
     // Decode finishes only the third four-token block.
-    CacheHandoffOrigins handoff{10, CacheReuseOriginPrefix{4, 4, std::string(1, char(O::Decode))}, {}};
     std::vector<O> origins;
-    for (size_t i = 0; i < 3; ++i) origins.push_back(handoff.origin(i, 4));
+    for (size_t i = 0; i < 3; ++i) {
+        origins.push_back(blockComputeOrigin(i, 4, 10));
+    }
     const auto wire = encodeCacheKeyMetas(origins, 3);
     EXPECT_EQ(wire, (std::vector<std::string>{"P", "P", "D"}));
-    const auto counts = countBlockOrigins(decodeCacheKeyMetas(wire, 0, 3), 4, 12);
-    EXPECT_EQ(counts.prefill, 8);
-    EXPECT_EQ(counts.decode, 4);
-    EXPECT_EQ(counts.unknown, 0);
+    EXPECT_EQ(remoteDecodeCacheKeys({101, 102, 103}, 0, 3, decodeCacheKeyMetas(wire, 0, 3)),
+              (std::vector<int64_t>{103}));
 }
 
 }  // namespace rtp_llm::kvcm
