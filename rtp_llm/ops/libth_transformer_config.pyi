@@ -1745,6 +1745,7 @@ class SpecialTokens:
     def __init__(self) -> None:
         ...
 class SpeculativeExecutionConfig:
+    ngram_max_verify_width: typing.ClassVar[int]
     checkpoint_path: str
     force_score_context_attention: bool
     force_stream_sample: bool
@@ -1760,11 +1761,17 @@ class SpeculativeExecutionConfig:
     sp_dspark_verify_mode: str
     sp_dspark_verify_budget_mode: str
     sp_rejection_sample_method: str
+    sp_dspark_ngram_mode: str
+    sp_dspark_ngram_branch_policy: str
+    sp_dspark_ngram_low_conf_threshold: float
+    sp_dspark_verify_max_draft_tokens: int
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:
         ...
     def __setstate__(self, arg0: tuple) -> None:
+        ...
+    def speculative_reserve_step(self) -> int:
         ...
     def to_string(self) -> str:
         ...

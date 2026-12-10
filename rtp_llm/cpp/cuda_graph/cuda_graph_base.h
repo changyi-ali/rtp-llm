@@ -45,6 +45,7 @@ struct GraphParams {
     bool             is_target_verify             = false;
     bool             is_packed_target_verify      = false;
     int              dspark_capacity_query_width  = 0;  // V41 fixed-bank capacity reuse; 0 retains legacy.
+    int                  dspark_ngram_neural_drafts   = 0;  // Candidates guaranteed on an n-gram miss.
     CudaGraphRole    role                         = CudaGraphRole::AUTO;
     int              max_seq_len                  = 0;
     int              num_tokens_per_bs      = 1;  // Number of tokens per batch (1 for decode, max_seq_len for prefill)

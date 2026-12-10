@@ -276,9 +276,12 @@ class PackedMetadataPrepareModel:
 class CapacityKVModel(PackedMetadataPrepareModel):
     """Exercise real graph staging and the V4.1 FP8 writer with visible owners."""
 
-    def __init__(self, graph_batch):
+    def __init__(self, graph_batch, pages_per_request=2):
         self.pool = torch.full(
-            (2 * graph_batch + 1, 32, 584), 165, dtype=torch.uint8, device="cuda"
+            (pages_per_request * graph_batch + 1, 32, 584),
+            165,
+            dtype=torch.uint8,
+            device="cuda",
         )
         self.columns = torch.arange(512, dtype=torch.bfloat16, device="cuda") / 512
 
@@ -813,7 +816,7 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
         if torch.version.hip:
             self.skipTest("V4.1 capacity reuse and FP8 writer are CUDA-only")
         cases = {
-            (4, 3, 16): (
+            (4, 3, 16, 5): (
                 (4, [1, 3, 6, 6]),
                 (3, [6, 6, 4, 0]),
                 (3, [4, 6, 6, 0]),
@@ -821,38 +824,64 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                 (3, [2, 4, 6, 4]),  # Unchanged fixed3 fake geometry.
                 (4, [6, 6, 3, 1]),
             ),
-            (8, 3, 32): (
+            (8, 3, 32, 5): (
                 (8, [4] * 8),
                 (5, [6, 6, 6, 6, 6, 2, 0, 0]),
                 (8, [1, 1, 3, 5, 6, 6, 4, 6]),
             ),
-            (16, 3, 64): ((9, [6] * 9 + [4, 4, 2, 0, 0, 0, 0]),),
+            (16, 3, 64, 5): ((9, [6] * 9 + [4, 4, 2, 0, 0, 0, 0]),),
             # Nondivisible live rows, exact bucket hits and a rounded-full
             # batch at gamma=5 all stay on the one packed fractional bank.
-            (4, 2.5, 14): (
+            (4, 2.5, 14, 5): (
                 (3, [1, 4, 6, 3]),
                 (4, [4, 1, 6, 3]),
                 (1, [4, 4, 4, 2]),
                 (3, [6, 4, 1, 3]),
             ),
             # ceil(3 * 3.4) spends 11 drafts across three live requests.
-            (4, 3.4, 18): (
+            (4, 3.4, 18, 5): (
                 (3, [6, 3, 5, 4]),
                 (4, [4, 3, 5, 6]),
                 (1, [5, 5, 5, 3]),
             ),
-            (4, 4.5, 22): ((1, [6, 6, 6, 4]), (3, [6, 5, 6, 5])),
+            (4, 4.5, 22, 5): ((1, [6, 6, 6, 4]), (3, [6, 5, 6, 5])),
+            # Width 8 allows one request to spend borrowed rows on the ngram
+            # tail. The same bank also replays the base DP alignment geometry.
+            (4, 3.4, 18, 8): (
+                (3, [9, 6, 3, 0]),
+                (2, [3, 9, 5, 1]),
+                (3, [3, 6, 9, 0]),
+                (3, [5, 5, 4, 4]),
+            ),
+            (4, 4, 20, 8): (
+                (3, [9, 6, 3, 2]),
+                (2, [3, 9, 5, 3]),
+                (3, [3, 6, 9, 2]),
+                (4, [9, 4, 5, 2]),
+            ),
+            (4, 3.4, 18, 10): ((3, [11, 6, 1, 0]), (3, [1, 6, 11, 0])),
+            (4, 4, 20, 16): (
+                (4, [17, 1, 1, 1]),
+                (3, [2, 1, 15, 2]),
+                (4, [1, 1, 1, 17]),
+            ),
         }
         draft_rows = {
             3: [],  # The integer budget uses the existing fixed-width graph.
             2.5: [0, 3, 5, 8, 10],
             3.4: [0, 4, 7, 11, 14],
+            4: [0, 4, 8, 12, 16],
             4.5: [0, 5, 9, 14, 18],
         }
-        for (graph_batch, budget, capacity), layouts in cases.items():
-            with self.subTest(graph_batch=graph_batch, budget=budget):
-                captured = CapacityKVModel(graph_batch)
-                eager = CapacityKVModel(graph_batch)
+        for (graph_batch, budget, capacity, verify_width), layouts in cases.items():
+            with self.subTest(
+                graph_batch=graph_batch, budget=budget, verify_width=verify_width
+            ):
+                pages_per_request = (
+                    1 + (verify_width + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK
+                )
+                captured = CapacityKVModel(graph_batch, pages_per_request)
+                eager = CapacityKVModel(graph_batch, pages_per_request)
                 runner = CudaGraphRunner()
                 runner.init_dspark_budgets(
                     captured,
@@ -861,11 +890,12 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     KERNEL_BLOCK_TABLE_WIDTH,
                     [graph_batch],
                     GROUP_TAGS,
-                    5,
+                    verify_width,
                     budget,
                     False,
-                    capacity_query_width=6,
+                    capacity_query_width=verify_width + 1,
                     draft_rows_by_batch=draft_rows[budget],
+                    ngram_neural_drafts=5 if verify_width > 5 else 0,
                 )
                 self.assertEqual(runner.capturedBudgets(), [budget])
                 captured.pool.fill_(165)

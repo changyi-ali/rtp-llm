@@ -99,8 +99,11 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
 
     if (!point_mass) {
         RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(0) == batch_size, "draft_probs_d shape[0] mismatch");
-        RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(1) == num_speculative_tokens,
-                                "draft_probs_d shape[1] mismatch");
+        RTP_LLM_CHECK_WITH_INFO(
+            params.draft_probs_d.size(1)
+                    == (params.draft_probability_steps < 0 ? num_speculative_tokens : params.draft_probability_steps)
+                && params.draft_probs_d.size(1) <= num_speculative_tokens,
+            "draft_probs_d shape[1] mismatch");
         RTP_LLM_CHECK_WITH_INFO(params.target_probs_indices_d.defined()
                                     || params.draft_probs_d.size(2) == target_vocab_size,
                                 "draft_probs_d shape[2] mismatch");
@@ -145,6 +148,12 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
         checkRejectionSamplingTensor(params.force_mask_d, "force_mask_d", torch::kBool, 1);
         checkSameDevice(params.force_mask_d, "force_mask_d", device);
         RTP_LLM_CHECK_WITH_INFO(params.force_mask_d.size(0) == batch_size, "force_mask_d shape[0] mismatch");
+    }
+    if (params.deterministic_draft_start.defined()) {
+        checkRejectionSamplingTensor(params.deterministic_draft_start, "deterministic_draft_start", torch::kInt32, 1);
+        checkSameDevice(params.deterministic_draft_start, "deterministic_draft_start", device);
+        RTP_LLM_CHECK_WITH_INFO(params.deterministic_draft_start.size(0) == batch_size,
+                                "deterministic_draft_start shape[0] mismatch");
     }
     if (params.valid_draft_lengths_d.defined()) {
         checkRejectionSamplingTensor(params.valid_draft_lengths_d, "valid_draft_lengths_d", torch::kInt32, 1);
@@ -756,6 +765,8 @@ void rejectionSampling(const RejectionSamplingParams& params) {
     torch::Tensor aligned_draft_probs, accept_target_probs, accept_draft_probs;
     const bool    compact     = params.target_probs_indices_d.defined();
     float*        draft_probs = params.draft_probs_point_mass ? nullptr : params.draft_probs_d.data_ptr<float>();
+    const int32_t* deterministic_start =
+        params.deterministic_draft_start.defined() ? params.deterministic_draft_start.data_ptr<int32_t>() : nullptr;
     if (compact) {
         aligned_draft_probs = torch::empty_like(params.target_probs_d.narrow(1, 0, config.num_speculative_tokens));
         auto accept_shape   = std::vector<int64_t>{config.batch_size, config.num_speculative_tokens};
@@ -777,7 +788,9 @@ void rejectionSampling(const RejectionSamplingParams& params) {
             config.target_vocab_size,
             draft_compact_width,
             static_cast<int>(params.draft_probs_d.size(2)),
-            stream));
+            stream,
+            params.draft_probability_steps,
+            deterministic_start));
         draft_probs = aligned_draft_probs.data_ptr<float>();
     }
     check_cuda_value(invokeRejectionSampling(
@@ -804,7 +817,10 @@ void rejectionSampling(const RejectionSamplingParams& params) {
         compact ? accept_draft_probs.data_ptr<float>() : nullptr,
         params.output_verified_draft_lengths_d.defined() ? params.output_verified_draft_lengths_d.data_ptr<int32_t>() :
                                                            nullptr,
-        params.block_verification));
+        params.block_verification,
+        compact ? config.num_speculative_tokens : params.draft_probability_steps,
+        // The remap already aligned the point masses to the compact target's IDs.
+        compact || params.draft_probs_point_mass ? nullptr : deterministic_start));
 }
 
 bool rejectionSamplingSupportsFinalize() {
@@ -1336,6 +1352,8 @@ hipError_t invokeRejectionSampling(DType*      draft_probs,
 namespace rtp_llm {
 
 void rejectionSampling(const RejectionSamplingParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(params.draft_probability_steps < 0 && !params.deterministic_draft_start.defined(),
+                            "mixed neural/ngram rejection is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(!params.valid_draft_lengths_d.defined(),
                             "bounded rejection sampling (valid_draft_lengths_d) is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(!params.block_verification, "block verification requires CUDA");
@@ -1669,6 +1687,8 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
 }
 
 void rejectionSampling(const RejectionSamplingParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(params.draft_probability_steps < 0 && !params.deterministic_draft_start.defined(),
+                            "mixed neural/ngram rejection is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(!params.valid_draft_lengths_d.defined(),
                             "bounded rejection sampling (valid_draft_lengths_d) is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(false, "rejection sampling is not supported on this device");

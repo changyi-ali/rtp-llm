@@ -773,11 +773,13 @@ TEST_F(GenerateStreamStateTest, testMtpUpperBoundSwaGrowthUsesSynchronizedRetain
         int block_size;
         int sliding_window;
         int gamma;
+        int verify_width;
         int expected_retained;
     };
     const std::vector<Case> cases = {
-        {256, 128, 3, 3},  // DSpARK reserve=9, advance=4 => R_alloc=3 > R_async=2 (vs 11 previously)
-        {16, 16, 6, 5},    // DSpARK reserve=18, advance=7 => R_async=5 > R_alloc=4, prefill tail=2 covers swa=16
+        {256, 128, 3, 0, 3},  // DSpARK reserve=9, advance=4 => R_alloc=3 > R_async=2
+        {16, 16, 6, 0, 5},    // DSpARK reserve=18, advance=7 => R_async=5 > R_alloc=4
+        {8, 8, 5, 8, 8},      // n-gram reserve=24, advance=9 => R_async=8, using gamma+1 would keep only 7
     };
 
     const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
@@ -786,8 +788,15 @@ TEST_F(GenerateStreamStateTest, testMtpUpperBoundSwaGrowthUsesSynchronizedRetain
         SpeculativeExecutionConfig sp_config;
         sp_config.type              = SP_TYPE_DSPARK;
         sp_config.gen_num_per_cycle = c.gamma;
-        const int reserve_step      = static_cast<int>(sp_config.speculativeReserveStep());
-        const int max_advance       = c.gamma + 1;
+        if (c.verify_width > 0) {
+            sp_config.sp_dspark_ngram_mode              = "tail_extend";
+            sp_config.sp_dspark_verify_max_draft_tokens = c.verify_width;
+            sp_config.sp_dspark_confidence_mode         = "bounded";
+            sp_config.sp_dspark_verify_mode             = "packed";
+            sp_config.sp_dspark_verify_budget           = 3.4;
+        }
+        const int reserve_step = static_cast<int>(sp_config.speculativeReserveStep());
+        const int max_advance  = (c.verify_width > 0 ? c.verify_width : c.gamma) + 1;
 
         auto config                          = test::makeSimpleMhaCacheConfig(1, 32, c.block_size, DataType::TYPE_INT8);
         auto groups                          = config.topology().groups();
@@ -847,8 +856,9 @@ TEST_F(GenerateStreamStateTest, testMtpUpperBoundSwaGrowthUsesSynchronizedRetain
                 }
                 prev_live[slot] = is_live;
             }
-            const int64_t oldest_consumer_len =
-                std::max<int64_t>(prompt_length, static_cast<int64_t>(host_length) - 2LL * max_advance);
+            // The allocator reserves from the next upper bound. Its two in-flight advances include this round.
+            const int64_t oldest_consumer_len = std::max<int64_t>(
+                prompt_length, static_cast<int64_t>(state.next_seq_len_upper_bound) - 2LL * max_advance - 2);
             const int64_t earliest_token = std::max<int64_t>(0, oldest_consumer_len - c.sliding_window);
             const size_t  first_required_slot = static_cast<size_t>(earliest_token / c.block_size);
             for (size_t slot = first_required_slot; slot < blocks.size(); ++slot) {

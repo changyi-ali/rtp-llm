@@ -257,8 +257,9 @@ __device__ __forceinline__ void finalizeSpecAcceptRow(IdType*       output_token
             output_token_ids[row_idx * row_width + i] = draft_token_ids[row_idx * num_speculative_tokens + i];
         }
         // Bonus token: last column of the target slot after the valid prefix.
+        const int64_t target_row = static_cast<int64_t>(row_idx) * row_width + valid_length;
         output_token_ids[row_idx * row_width + valid_length] =
-            target_token_ids[(row_idx * row_width + valid_length) * target_token_stride + target_token_stride - 1];
+            target_token_ids[target_row * target_token_stride + target_token_stride - 1];
         output_accepted_token_num[row_idx] = valid_length + 1;
         for (int i = valid_length + 1; i < row_width; ++i) {
             output_token_ids[row_idx * row_width + i] = IdType(-1);
@@ -291,7 +292,7 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
                                           int            batch_size,
                                           int            num_speculative_tokens,
                                           int            target_vocab_size,
-                                          bool           draft_probs_point_mass,
+                                          int            draft_probability_steps,
                                           bool           target_probs_point_mass,
                                           const bool*    force_mask,
                                           bool           finalize_outputs,
@@ -299,7 +300,8 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
                                           const IdType*  target_candidate_ids,
                                           const DType*   accept_target_probs,
                                           const DType*   accept_draft_probs,
-                                          int32_t*       output_verified_draft_lengths) {
+                                          int32_t*       output_verified_draft_lengths,
+                                          const int32_t* deterministic_draft_start) {
     static_assert(!BLOCK_VERIFICATION || std::is_same_v<IdType, int32_t>,
                   "Block verification stores FP32 prefix weights in signed int32 token slots");
     constexpr float kLogZero = -cuda::std::numeric_limits<float>::infinity();
@@ -320,14 +322,22 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
                                  num_speculative_tokens :
                                  max(0, min(valid_draft_lengths[row_idx], num_speculative_tokens));
 
+    // The row boundary chooses which distribution to verify. Neural q still
+    // uses its physical [B,N,V] stride, regardless of this row's boundary.
+    const int neural_length = deterministic_draft_start ?
+                                  min(deterministic_draft_start[row_idx], draft_probability_steps) :
+                                  draft_probability_steps;
+
     // Accept loop is serial — only thread 0 performs it and broadcasts results via shared memory.
     __shared__ int  s_pos;
     __shared__ bool s_skip_residual_sampling;
 
     const bool    use_block  = BLOCK_VERIFICATION && do_sample[row_idx];
+    // Token history and probability tensors can exceed 2^32 elements even when the row counts fit int32.
     const int64_t draft_row  = int64_t(row_idx) * num_speculative_tokens;
-    const int64_t target_row = int64_t(row_idx) * (num_speculative_tokens + 1);
-    IdType*       row_output = output_token_ids + target_row;
+    const int64_t target_row     = int64_t(row_idx) * (num_speculative_tokens + 1);
+    const int64_t draft_prob_row = int64_t(row_idx) * draft_probability_steps;
+    IdType*       row_output     = output_token_ids + target_row;
 
     if (tx == 0) {
         if (output_verified_draft_lengths) {
@@ -345,11 +355,11 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
             // that token and 0.0f otherwise — bit-identical to reading the
             // materialized one-hot matrix, which the greedy sampler skipped.
             float target_prob = target_candidate_ids    ? accept_target_probs[draft_row + i] :
-                      target_probs_point_mass ? (draft_id == target_id ? 1.0f : 0.0f) :
-                                                target_probs[(target_row + i) * target_vocab_size + draft_id];
+                                target_probs_point_mass ? (draft_id == target_id ? 1.0f : 0.0f) :
+                                                          target_probs[(target_row + i) * target_vocab_size + draft_id];
             float draft_prob = target_candidate_ids   ? accept_draft_probs[draft_row + i] :
-                      draft_probs_point_mass ? 1.0f :
-                                               draft_probs[(draft_row + i) * target_vocab_size + draft_id];
+                      i >= neural_length ? 1.0f :
+                                               draft_probs[(draft_prob_row + i) * target_vocab_size + draft_id];
             if (use_block) {
                 // Algorithm 2 of Sun et al. (arXiv:2403.10444). Keep log h_i in
                 // the unused output slot until the backward pass chooses a prefix.
@@ -442,10 +452,10 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
             } else {
                 target.load(target_probs + (target_row + step) * target_vocab_size + first);
             }
-            if (draft_probs_point_mass) {
+            if (step >= neural_length) {
                 synthesizePointMassProbVec<VEC_SIZE>(draft, draft_token_ids[draft_row + step], first);
             } else {
-                draft.load(draft_probs + (draft_row + step) * target_vocab_size + first);
+                draft.load(draft_probs + (draft_prob_row + step) * target_vocab_size + first);
             }
 #pragma unroll
             for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -609,11 +619,13 @@ __global__ void remap_draft_topk_kernel(const int32_t* __restrict__ draft_candid
                                         float* __restrict__ aligned_draft_probs,
                                         float* __restrict__ accept_target_probs,
                                         float* __restrict__ accept_draft_probs,
-                                        int num_speculative_tokens,
-                                        int compact_width,
-                                        int draft_compact_width,
-                                        int draft_prob_width,
-                                        int table_size) {
+                                        int            num_speculative_tokens,
+                                        int            compact_width,
+                                        int            draft_compact_width,
+                                        int            draft_prob_width,
+                                        int            table_size,
+                                        int            draft_probability_steps,
+                                        const int32_t* deterministic_draft_start) {
     constexpr unsigned kFingerprintShift = 16;
     constexpr unsigned kIndexMask        = (1u << kFingerprintShift) - 1u;
     constexpr int      kEmpty            = -1;
@@ -625,19 +637,40 @@ __global__ void remap_draft_topk_kernel(const int32_t* __restrict__ draft_candid
     const int32_t*        target_ids = target_candidate_ids + target_row * compact_width;
     const float*          target_q   = target_probs + target_row * compact_width;
     float*                aligned_p  = aligned_draft_probs + row * compact_width;
+    const int             step       = row % num_speculative_tokens;
+    const int neural_length = deterministic_draft_start ? min(deterministic_draft_start[row / num_speculative_tokens],
+                                                              draft_probability_steps) :
+                                                          draft_probability_steps;
+    if (step >= neural_length) {
+        // Align the delta in original token coordinates, including a proposal
+        // absent from target top-k (target probability zero).
+        if (threadIdx.x == 0) {
+            accept_target_probs[row] = 0.0f;
+            accept_draft_probs[row]  = 1.0f;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < compact_width; i += blockDim.x) {
+            const bool same = target_ids[i] == sampled_id;
+            aligned_p[i]    = same ? 1.0f : 0.0f;
+            if (same)
+                accept_target_probs[row] = target_q[i];
+        }
+        return;
+    }
+    const int64_t draft_row = (row / num_speculative_tokens) * draft_probability_steps + step;
     // The draft may run a narrower candidate cap than the target: every draft
     // lookup/stride below uses the draft width, while the aligned output keeps the
     // target width (a target candidate outside the draft cap simply gets 0, i.e.
     // q = 0 there, which is exactly what the residual expects).
     const bool            compact    = draft_candidate_ids != nullptr;
-    const int32_t*        draft_ids  = compact ? draft_candidate_ids + row * draft_compact_width : nullptr;
-    const float*          draft_p    = compact ? draft_probs + row * draft_compact_width : nullptr;
+    const int32_t*        draft_ids  = compact ? draft_candidate_ids + draft_row * draft_compact_width : nullptr;
+    const float*          draft_p    = compact ? draft_probs + draft_row * draft_compact_width : nullptr;
     extern __shared__ int table[];
     if (threadIdx.x == 0) {
         accept_target_probs[row] = 0.0f;
         accept_draft_probs[row]  = draft_candidate_ids || sampled_id < 0 || sampled_id >= draft_prob_width ?
                                        0.0f :
-                                       draft_probs[row * draft_prob_width + sampled_id];
+                                       draft_probs[draft_row * draft_prob_width + sampled_id];
     }
     if (compact) {
         for (int i = threadIdx.x; i < table_size; i += blockDim.x) {
@@ -694,7 +727,7 @@ __global__ void remap_draft_topk_kernel(const int32_t* __restrict__ draft_candid
                 slot = (slot + 1) & table_mask;
             }
         } else if (id >= 0 && id < draft_prob_width) {
-            value = draft_probs[row * draft_prob_width + id];
+            value = draft_probs[draft_row * draft_prob_width + id];
         }
         aligned_p[i] = value;
         if (id == sampled_id) {
@@ -758,7 +791,9 @@ cudaError_t invokeRemapDraftTopk(const int32_t* draft_candidate_ids,
                                  int            compact_width,
                                  int            draft_compact_width,
                                  int            draft_prob_width,
-                                 cudaStream_t   stream) {
+                                 cudaStream_t   stream,
+                                 int            draft_probability_steps,
+                                 const int32_t* deterministic_draft_start) {
     if (batch_size == 0 || num_speculative_tokens == 0) {
         return cudaSuccess;
     }
@@ -802,7 +837,9 @@ cudaError_t invokeRemapDraftTopk(const int32_t* draft_candidate_ids,
                                         compact_width,
                                         draft_compact_width,
                                         draft_prob_width,
-                                        table_size);
+                                        table_size,
+                                        draft_probability_steps < 0 ? num_speculative_tokens : draft_probability_steps,
+                                        deterministic_draft_start);
     return cudaGetLastError();
 }
 
@@ -829,7 +866,9 @@ cudaError_t invokeRejectionSampling(DType*         draft_probs,
                                     const DType*   accept_target_probs,
                                     const DType*   accept_draft_probs,
                                     int32_t*       output_verified_draft_lengths,
-                                    bool           block_verification) {
+                                    bool           block_verification,
+                                    int            draft_probability_steps,
+                                    const int32_t* deterministic_draft_start) {
     if (batch_size == 0) {
         return cudaSuccess;
     }
@@ -841,6 +880,8 @@ cudaError_t invokeRejectionSampling(DType*         draft_probs,
     dim3           nblks(batch_size);
     dim3           nthrs(BLOCK_THREADS);
 
+    int neural_steps =
+        draft_probs_point_mass ? 0 : (draft_probability_steps < 0 ? num_speculative_tokens : draft_probability_steps);
     void* args[] = {&draft_probs,
                     &draft_token_ids,
                     &uniform_samples,
@@ -853,7 +894,7 @@ cudaError_t invokeRejectionSampling(DType*         draft_probs,
                     &batch_size,
                     &num_speculative_tokens,
                     &target_vocab_size,
-                    &draft_probs_point_mass,
+                    &neural_steps,
                     &target_probs_point_mass,
                     &force_mask,
                     &finalize_outputs,
@@ -861,7 +902,8 @@ cudaError_t invokeRejectionSampling(DType*         draft_probs,
                     &target_candidate_ids,
                     &accept_target_probs,
                     &accept_draft_probs,
-                    &output_verified_draft_lengths};
+                    &output_verified_draft_lengths,
+                    &deterministic_draft_start};
 
     DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
         auto kernel =
@@ -898,7 +940,9 @@ cudaError_t invokeRejectionSampling(DType*         draft_probs,
                                                  const DType*   accept_target_probs,                                   \
                                                  const DType*   accept_draft_probs,                                    \
                                                  int32_t*       output_verified_draft_lengths,                         \
-                                                 bool           block_verification);
+                                                 bool           block_verification,                                    \
+                                                 int            draft_probability_steps,                               \
+                                                 const int32_t* deterministic_draft_start);
 
 INSTANTIATE_REJECTION_SAMPLING(float, int);
 }  // namespace rtp_llm

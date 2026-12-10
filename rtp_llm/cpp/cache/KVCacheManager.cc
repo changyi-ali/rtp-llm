@@ -1325,11 +1325,11 @@ int KVCacheManager::swaMaxMtpAdvance() const {
     if (!enable_swa_async_mtp_reservation_ || sp_config_.type == SP_TYPE_NONE) {
         return 0;
     }
-    RTP_LLM_CHECK_WITH_INFO(sp_config_.gen_num_per_cycle >= 0
-                                && sp_config_.gen_num_per_cycle < std::numeric_limits<int>::max(),
-                            "speculative gen_num_per_cycle is out of range for SWA advance: %ld",
-                            sp_config_.gen_num_per_cycle);
-    return static_cast<int>(sp_config_.gen_num_per_cycle + 1);
+    const int64_t verify_width = sp_config_.verifyDraftWidth();
+    RTP_LLM_CHECK_WITH_INFO(verify_width >= 0 && verify_width < std::numeric_limits<int>::max(),
+                            "speculative verify width is out of range for SWA advance: %ld",
+                            verify_width);
+    return static_cast<int>(verify_width + 1);
 }
 
 int64_t KVCacheManager::swaDecodePublicationUnit() const {

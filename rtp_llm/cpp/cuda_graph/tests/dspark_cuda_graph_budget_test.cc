@@ -21,6 +21,54 @@ TEST(DSparkCudaGraphBudgetTest, FixedBudgetCapturesOnlyItsOwnGeometry) {
     }
 }
 
+TEST(DSparkCudaGraphBudgetTest, NgramReusesPaddingUpToGuaranteedNeuralDrafts) {
+    constexpr int          neural_drafts = 5;
+    constexpr int          verify_width  = 8;
+    const std::vector<int> buckets{1, 16, 32, 40, 48, 56};
+    for (int budget_tenths : {0, 1, 25, 34, 40, 50}) {
+        std::vector<int64_t> drafts(buckets.back() + 1);
+        for (int batch = 1; batch <= buckets.back(); ++batch) {
+            drafts[batch] = (batch * budget_tenths + 9) / 10;
+        }
+        const auto table = makeDSparkFractionalCapacityTable(buckets, drafts, neural_drafts);
+        ASSERT_EQ(table.size(), drafts.size());
+        for (int batch = 1; batch <= buckets.back(); ++batch) {
+            SCOPED_TRACE(::testing::Message() << "budget_tenths=" << budget_tenths << " batch=" << batch);
+            const auto    graph_batch = *std::lower_bound(buckets.begin(), buckets.end(), batch);
+            const int64_t capacity    = graph_batch + drafts[graph_batch];
+            const int64_t base_rows   = batch + drafts[batch];
+            const int64_t headroom    = batch * neural_drafts - drafts[batch];
+            const int64_t borrowed    = budget_tenths == 0 ? 0 : std::min(capacity - base_rows, headroom);
+            const auto    plan        = makeDSparkCapacityPlan(table[batch], batch, verify_width);
+            const auto    idle_plan   = makeDSparkCapacityPlan(table[batch], batch, verify_width, /*idle_rank=*/true);
+            ASSERT_TRUE(plan);
+            ASSERT_TRUE(idle_plan);
+            // Capture constructs physical input lengths from consecutive nominal prefixes.
+            EXPECT_EQ(table[batch].exact_query_rows, base_rows);
+            EXPECT_EQ(table[batch].exact_query_rows - table[batch - 1].exact_query_rows,
+                      1 + drafts[batch] - drafts[batch - 1]);
+            EXPECT_EQ(plan->graph.graph_batch, graph_batch);
+            EXPECT_EQ(plan->graph.token_capacity, capacity);
+            EXPECT_EQ(plan->draftBudget(), drafts[batch] + borrowed);
+            EXPECT_EQ(plan->query_rows, base_rows + borrowed);
+            EXPECT_EQ(idle_plan->query_rows, base_rows);
+            EXPECT_FALSE(isDSparkCapacityShape(*plan, plan->query_rows + 1));
+            if (borrowed > 1) {
+                EXPECT_FALSE(isDSparkCapacityShape(*plan, base_rows + 1));
+            }
+            for (const auto rows : {base_rows, plan->query_rows}) {
+                // The all-fake DP round retains base_rows while real requests can use the borrowed rows.
+                EXPECT_TRUE(isDSparkCapacityShape(*plan, rows));
+                int64_t total_rows = rows;
+                for (int ghost = 0; ghost < graph_batch - batch; ++ghost) {
+                    total_rows += dsparkDummyQueryLength(rows, capacity, ghost, 1 + (budget_tenths + 9) / 10);
+                }
+                EXPECT_EQ(total_rows, capacity);
+            }
+        }
+    }
+}
+
 TEST(DSparkCudaGraphBudgetTest, FractionalBudgetsCaptureExactRowsWithBoundedGhosts) {
     const std::vector<int> buckets{1,   16,  32,  36,  40,  48,  56,  64,  72,  80,  84,  88,  96, 104,
                                    112, 120, 128, 136, 144, 152, 160, 168, 184, 200, 216, 232, 256};

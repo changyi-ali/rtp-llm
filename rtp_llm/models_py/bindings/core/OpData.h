@@ -463,6 +463,12 @@ struct RejectionSamplingParams {
     torch::Tensor output_verified_draft_lengths_d;
     // Joint prefix verification for stochastic CUDA drafts (Sun et al., Algorithm 2).
     bool block_verification = false;
+    // Physical q has this many neural columns; later proposals are deterministic.
+    // -1 requires the historical full-width q shape.
+    int draft_probability_steps = -1;
+    // Optional device int32 [B]. Selects each request's first deterministic
+    // proposal without changing the physical stride of draft_probs_d.
+    torch::Tensor deterministic_draft_start;
 };
 
 // One DSpARK draft step's fused distribution build:

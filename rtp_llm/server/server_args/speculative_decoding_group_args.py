@@ -197,6 +197,47 @@ def init_speculative_decoding_group_args(parser, sp_config):
     )
 
     speculative_decoding_group.add_argument(
+        "--sp_dspark_ngram_mode",
+        env_name="SP_DSPARK_NGRAM_MODE",
+        bind_to=(sp_config, "sp_dspark_ngram_mode"),
+        choices=["off", "tail_extend", "hybrid_both"],
+        type=str,
+        default="off",
+        help="tail_extend extends five V4.1 neural drafts using request-local GPU ngram matches. "
+        "hybrid_both can also replace a low-confidence suffix starting at neural positions 2–5. "
+        "Requires bounded packed verification and a fixed budget between 0 and 5.",
+    )
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_ngram_branch_policy",
+        env_name="SP_DSPARK_NGRAM_BRANCH_POLICY",
+        bind_to=(sp_config, "sp_dspark_ngram_branch_policy"),
+        choices=["prefix", "latest"],
+        type=str,
+        default="prefix",
+        help="prefix checks each ngram successor. latest copies a continuation "
+        "from the latest matching occurrence.",
+    )
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_ngram_low_conf_threshold",
+        env_name="SP_DSPARK_NGRAM_LOW_CONF_THRESHOLD",
+        bind_to=(sp_config, "sp_dspark_ngram_low_conf_threshold"),
+        type=float,
+        default=0.5,
+        help="In hybrid_both, a neural draft confidence below this threshold "
+        "can trigger a historical continuation. Range: [0, 1].",
+    )
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_verify_max_draft_tokens",
+        env_name="SP_DSPARK_VERIFY_MAX_DRAFT_TOKENS",
+        bind_to=(sp_config, "sp_dspark_verify_max_draft_tokens"),
+        type=int,
+        default=0,
+        help="Candidate width including the ngram tail. With ngram enabled, set a width "
+        "above GEN_NUM_PER_CIRCLE and at most 16. Zero selects 8 with ngram enabled "
+        "and the neural proposal width with ngram off.",
+    )
+
+    speculative_decoding_group.add_argument(
         "--force_score_context_attention",
         env_name="FORCE_SCORE_CONTEXT_ATTENTION",
         bind_to=(sp_config, "force_score_context_attention"),

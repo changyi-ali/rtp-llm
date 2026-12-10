@@ -53,31 +53,35 @@ cudaError_t invokeRejectionSampling(DType*       draft_probs,
                                     // output caps or EOS/window clipping; no bonus token.
                                     int32_t* output_verified_draft_lengths = nullptr,
                                     // Jointly verify stochastic draft prefixes (Sun et al., Algorithm 2).
-                                    bool block_verification = false);
+                                    bool           block_verification      = false,
+                                    int            draft_probability_steps = -1,
+                                    const int32_t* deterministic_draft_start = nullptr);
 
 cudaError_t invokeRemapDraftTopk(const int32_t* draft_candidate_ids,
-                                const float* draft_probs,
-                                const int32_t* draft_token_ids,
-                                const int32_t* target_candidate_ids,
-                                const float* target_probs,
-                                float* aligned_draft_probs,
-                                float* accept_target_probs,
-                                float* accept_draft_probs,
-                                int batch_size,
-                                int num_speculative_tokens,
-                                // Target candidate width: the width of
-                                // target_candidate_ids/target_probs and of the
-                                // aligned draft output.
-                                int compact_width,
-                                // Draft candidate width: the width of
-                                // draft_candidate_ids/draft_probs when the draft
-                                // side is compact (0 for a dense draft). Draft and
-                                // target widths may differ: the draft may run a
-                                // narrower cap because truncating q is exact for
-                                // speculative rejection, truncating p is not.
-                                int draft_compact_width,
-                                // Draft probability row stride when the draft side
-                                // is dense (ignored when draft_candidate_ids is set).
-                                int          draft_prob_width,
-                                cudaStream_t stream);
+                                 const float*   draft_probs,
+                                 const int32_t* draft_token_ids,
+                                 const int32_t* target_candidate_ids,
+                                 const float*   target_probs,
+                                 float*         aligned_draft_probs,
+                                 float*         accept_target_probs,
+                                 float*         accept_draft_probs,
+                                 int            batch_size,
+                                 int            num_speculative_tokens,
+                                 // Target candidate width: the width of
+                                 // target_candidate_ids/target_probs and of the
+                                 // aligned draft output.
+                                 int compact_width,
+                                 // Draft candidate width: the width of
+                                 // draft_candidate_ids/draft_probs when the draft
+                                 // side is compact (0 for a dense draft). Draft and
+                                 // target widths may differ: the draft may run a
+                                 // narrower cap because truncating q is exact for
+                                 // speculative rejection, truncating p is not.
+                                 int draft_compact_width,
+                                 // Draft probability row stride when the draft side
+                                 // is dense (ignored when draft_candidate_ids is set).
+                                 int            draft_prob_width,
+                                 cudaStream_t   stream,
+                                 int            draft_probability_steps   = -1,
+                                 const int32_t* deterministic_draft_start = nullptr);
 }  // namespace rtp_llm
